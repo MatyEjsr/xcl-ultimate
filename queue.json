@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "repo": "MatyEjsr/xcl-ultimate",
+  "generated_at": "2026-12-04T15:38:37Z",
+  "counts": {
+    "total_open_scanned": 0,
+    "gate_passing_candidates": 0,
+    "needing_tests": 0,
+    "ready_to_merge": 0,
+    "llm_cached": 0,
+    "llm_calls_this_run": 0
+  },
+  "items": [],
+  "ready_to_merge": []
+}
