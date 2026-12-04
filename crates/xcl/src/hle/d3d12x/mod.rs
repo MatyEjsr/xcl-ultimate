@@ -60,6 +60,8 @@ mod placements;
 pub mod present;
 pub mod pso_async;
 mod queue_submit;
+mod quad_mask;
+mod quiet_waits;
 mod pso_manifest;
 pub mod real;
 mod scatter;

@@ -1530,6 +1530,12 @@ unsafe fn class_for(obj: *mut c_void, orig: usize, kind: Kind) -> usize {
             *e = super::guard::make_before(*e, (i - 1) as u64, super::bind::before_list_call);
         }
     }
+    // XCL_QUIET_WAITS=1: a call that may record work marks its list as written (`quiet_waits`)
+    if kind == Kind::CommandList && super::quiet_waits::enabled() {
+        for (i, e) in v.iter_mut().enumerate().skip(1) {
+            *e = super::guard::make_before(*e, (i - 1) as u64, super::quiet_waits::before_list_call);
+        }
+    }
     let leaked: &'static [usize] = Box::leak(v.into_boxed_slice());
     let ext = leaked.as_ptr() as usize + 8;
     EXTS.lock().unwrap().get_or_insert_with(HashSet::new).insert(ext);
@@ -1759,6 +1765,10 @@ fn console_slots(kind: Kind) -> Vec<(usize, usize)> {
                 (146, l::uav_barrier_x as usize),
                 (148, b::allocate_upload_memory as usize),
             ]
+            .into_iter()
+            // OMSetSampleMaskX of the newer layout (`quad_mask`, `XCL_SAMPLE_MASK=1`)
+            .chain(super::quad_mask::enabled().then_some((super::quad_mask::SLOT, super::quad_mask::sample_mask_x as usize)))
+            .collect()
         }
         _ => vec![],
     }
@@ -4392,20 +4402,30 @@ fn overrides(kind: Kind) -> Vec<(&'static str, usize)> {
             ("CreateShaderCacheSession", dev_create_shader_cache_session as usize),
             ("CreateCommandQueue1", dev_create_command_queue1 as usize),
         ]),
-        Kind::CommandList => v.extend_from_slice(&[
-            ("Release", cl_release as usize),
-            ("Close", cl_close as usize),
-            ("Reset", cl_reset as usize),
-            ("ClearState", cl_clear_state as usize),
-            ("DrawInstanced", cl_draw_instanced as usize),
-            ("DrawIndexedInstanced", cl_draw_indexed_instanced as usize),
-            ("SetPipelineState", cl_set_pipeline_state as usize),
-            ("ExecuteBundle", cl_execute_bundle as usize),
-            ("SetMarker", cl_set_marker as usize),
-            ("OMSetRenderTargets", cl_om_set_render_targets as usize),
-            ("ClearRenderTargetView", cl_clear_rtv as usize),
-            ("ExecuteIndirect", cl_execute_indirect as usize),
-        ]),
+        Kind::CommandList => {
+            v.extend_from_slice(&[
+                ("Release", cl_release as usize),
+                ("Close", cl_close as usize),
+                ("Reset", cl_reset as usize),
+                ("ClearState", cl_clear_state as usize),
+                ("DrawInstanced", cl_draw_instanced as usize),
+                ("DrawIndexedInstanced", cl_draw_indexed_instanced as usize),
+                ("SetPipelineState", cl_set_pipeline_state as usize),
+                ("ExecuteBundle", cl_execute_bundle as usize),
+                ("SetMarker", cl_set_marker as usize),
+                ("OMSetRenderTargets", cl_om_set_render_targets as usize),
+                ("ClearRenderTargetView", cl_clear_rtv as usize),
+                ("ExecuteIndirect", cl_execute_indirect as usize),
+            ]);
+            // (`XCL_REBIND_SKIP=1`, port of xcl-dev/xcl#667: every other root signature set leaves
+            // what XCL's binds left on the list unknown, `bind::rebind_due`)
+            if super::bind::rebind_skip() {
+                v.extend_from_slice(&[
+                    ("SetGraphicsRootSignature", super::bind::external_root_signature::<true> as usize),
+                    ("SetComputeRootSignature", super::bind::external_root_signature::<false> as usize),
+                ]);
+            }
+        }
         Kind::DmaList => v.extend_from_slice(&[
             ("Release", cl_release as usize),
             ("Close", cl_close as usize),
@@ -13116,6 +13136,7 @@ pub(super) unsafe fn bind_pipeline_exact(this: *mut c_void, original: usize, raw
     let f: F = std::mem::transmute(orig_fn(this, slot!(this, "SetPipelineState")));
     f(this, raw as *mut c_void);
     super::dred::mark_pipeline(this, original, raw);
+    super::bind::note_pc_pso(this, raw);
 }
 
 /// Clear native pipeline state with an already-selected raw pointer. `raw == 0` is the
@@ -13138,6 +13159,7 @@ unsafe extern "system" fn cl_execute_bundle(this: *mut c_void, bundle: *mut c_vo
     super::list_x::on_execute_bundle(this as usize, bundle as usize);
     let f: F = std::mem::transmute(orig_fn(this, slot!(this, "ExecuteBundle")));
     f(this, bundle);
+    super::bind::invalidate_pc_bindings(this);
 }
 
 /// The title's markers are counted for `XCL_DRED=1`'s pipeline labels (`dred`).

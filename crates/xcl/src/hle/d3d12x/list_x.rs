@@ -111,6 +111,7 @@ pub(super) fn tracked_list_type(list: *mut c_void) -> Option<D3D12_COMMAND_LIST_
 /// A compute pipeline (a built one) on `list`, past the hook of a title's SetPipelineState.
 pub(super) unsafe fn set_compute_pipeline(list: *mut c_void, pso: *mut c_void) {
     pc::<unsafe extern "system" fn(*mut c_void, *mut c_void)>(list, PC_SET_PIPELINE_STATE)(list, pso);
+    super::bind::note_pc_pso(list, pso as usize);
 }
 
 pub(super) unsafe fn transition(list: *mut c_void, res: usize, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES) {
@@ -5088,6 +5089,7 @@ unsafe fn reset_reserved_segment(list: *mut c_void, alloc: usize, ty: D3D12_COMM
     });
     real::preserve_vtable(list, ext);
     if hr >= 0 {
+        super::bind::invalidate_pc_bindings(list);
         reset_copy_scratch(list);
         true
     } else {
@@ -5276,11 +5278,16 @@ unsafe fn emit_uav_barrier_pc(this: *mut c_void) {
 /// (`barrier_groups`) routed through `resource_barrier_x`.
 pub(super) unsafe extern "system" fn uav_barrier_x(this: *mut c_void, n: u32, barriers: *const c_void) {
     let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::ListBarrier);
-    emit_uav_barrier_pc(this);
+    // (`XCL_QUIET_WAITS=1`: left out when nothing was written since the last full wait)
+    if super::quiet_waits::wait_needed(this) {
+        emit_uav_barrier_pc(this);
+    }
     if super::barrier_groups::enabled() {
         let moves = super::barrier_groups::transitions(n, barriers, list_type(this) == D3D12_COMMAND_LIST_TYPE_DIRECT);
         if !moves.is_empty() {
             resource_barrier_x(this, moves.len() as u32, moves.as_ptr());
+            // (transitions may record copies: the next full wait is recorded)
+            super::quiet_waits::wrote(this);
         }
     }
 }
@@ -5289,7 +5296,7 @@ pub(super) unsafe extern "system" fn uav_barrier_x(this: *mut c_void, n: u32, ba
 /// do not).
 unsafe fn flush_barrier(list: *mut c_void) {
     let ty = list_type(list);
-    if ty == D3D12_COMMAND_LIST_TYPE_DIRECT || ty == D3D12_COMMAND_LIST_TYPE_COMPUTE {
+    if (ty == D3D12_COMMAND_LIST_TYPE_DIRECT || ty == D3D12_COMMAND_LIST_TYPE_COMPUTE) && super::quiet_waits::wait_needed(list) {
         emit_uav_barrier_pc(list);
     }
 }
@@ -5772,6 +5779,9 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
         pc::<unsafe extern "system" fn(*mut c_void, usize, usize) -> i32>(target, PC_RESET)(target, pc_alloc, init_pso)
     });
     real::preserve_vtable(target, ext_closed);
+    if reset_hr >= 0 {
+        super::bind::invalidate_pc_bindings(target);
+    }
     settle_kickoff_standby(
         standby,
         reset_hr >= 0,
@@ -5890,6 +5900,7 @@ pub(super) unsafe extern "system" fn set_depth_bias_x(this: *mut c_void, depth_b
         if let Some(base) = need_restore_base {
             let resolved = resolve_and_record_pipeline(this as usize, base);
             pc::<unsafe extern "system" fn(*mut c_void, usize)>(this, PC_SET_PIPELINE_STATE)(this, resolved);
+            super::bind::note_pc_pso(this, resolved);
         }
         if !need_native_call {
             return;
@@ -5934,6 +5945,7 @@ pub(super) unsafe extern "system" fn set_depth_bias_x(this: *mut c_void, depth_b
     if let Some(base) = restore {
         let resolved = resolve_and_record_pipeline(this as usize, base);
         pc::<unsafe extern "system" fn(*mut c_void, usize)>(this, PC_SET_PIPELINE_STATE)(this, resolved);
+        super::bind::note_pc_pso(this, resolved);
     }
 }
 
@@ -5974,6 +5986,7 @@ pub(super) unsafe fn prepare_draw(list: *mut c_void) {
     };
     let resolved = resolve_and_record_pipeline(list as usize, target);
     pc::<unsafe extern "system" fn(*mut c_void, usize)>(list, PC_SET_PIPELINE_STATE)(list, resolved);
+    super::bind::note_pc_pso(list, resolved);
     if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&(list as usize))) {
         s.using_fallback_pso = is_fallback;
     }

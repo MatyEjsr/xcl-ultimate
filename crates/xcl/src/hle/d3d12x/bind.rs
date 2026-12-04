@@ -74,6 +74,112 @@ struct State {
     /// (`XCL_TWO_PASS_HIGH_WATER`)
     res_need_max: u64,
     res_high: u64,
+    /// the console's quad sample mask leaves this list's draws out (`quad_mask`, only with
+    /// `XCL_SAMPLE_MASK=1`)
+    quad_skip: bool,
+    /// `XCL_REBIND_SKIP=1` (#667): last compute / graphics ABI root signature and pipeline set on the
+    /// PC list by `rebind` / `emit_two_pass_stage` / `emit_native_mesh_stage`, or pipeline set on
+    /// the PC list elsewhere (`note_pc_pso`); 0 = not known
+    bound_rs_compute: usize,
+    bound_rs_gfx: usize,
+    bound_pso: usize,
+}
+
+/// `OMSetSampleMaskX` on `list` (`quad_mask`): whether its draws from now on are left out.
+pub(super) fn set_quad_skip(list: *mut c_void, skip: bool) {
+    with(list, |s| s.quad_skip = skip);
+}
+
+/// Whether the console's quad sample mask leaves the draws of `list` out now (`quad_mask`).
+fn quad_skipped(list: *mut c_void) -> bool {
+    super::quad_mask::enabled() && with(list, |s| s.quad_skip)
+}
+
+// ---------------------------------------------------------------------------------------
+// `XCL_REBIND_SKIP=1`: XCL's binds leave what the PC list has bound already (port of
+// xcl-dev/xcl#667, there without a switch; here off unless set, read once)
+// ---------------------------------------------------------------------------------------
+
+/// `XCL_REBIND_SKIP=1`: `rebind`, `emit_two_pass_stage` and `emit_native_mesh_stage` set no root
+/// signature (and none of the four window views after it) and no pipeline the PC list has from
+/// them already (`State::bound_*`).
+/// Off: everything is set every time, as before, and the root-signature hooks are not installed.
+pub(super) fn rebind_skip() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("XCL_REBIND_SKIP").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// What `list` has bound from `rebind` / `emit_two_pass_stage` is not known any more (an
+/// ExecuteBundle, internal PC Reset, or a root signature set elsewhere). (#667)
+pub(super) fn invalidate_pc_bindings(list: *mut c_void) {
+    if rebind_skip() {
+        clear_pc_bindings(list);
+    }
+}
+
+fn clear_pc_bindings(list: *mut c_void) {
+    if let Some(e) = STATES.get(list as usize) {
+        let mut s = e.state.lock().unwrap();
+        (s.bound_rs_compute, s.bound_rs_gfx, s.bound_pso) = (0, 0, 0);
+    }
+}
+
+/// The PC list `list` has pipeline `pso` bound (any SetPipelineState on it; #667).
+pub(super) fn note_pc_pso(list: *mut c_void, pso: usize) {
+    if rebind_skip() {
+        bound_pso_is(list, pso);
+    }
+}
+
+fn bound_pso_is(list: *mut c_void, pso: usize) {
+    if let Some(e) = STATES.get(list as usize) {
+        e.state.lock().unwrap().bound_pso = pso;
+    }
+}
+
+/// A root signature of kind `gfx` was set on `list` by someone other than `rebind` /
+/// `emit_two_pass_stage`.
+fn forget_bound_rs(list: *mut c_void, gfx: bool) {
+    if let Some(e) = STATES.get(list as usize) {
+        let mut s = e.state.lock().unwrap();
+        if gfx {
+            s.bound_rs_gfx = 0;
+        } else {
+            s.bound_rs_compute = 0;
+        }
+    }
+}
+
+/// Root signature `rs` set on the PC list past XCL's hook of the setter (`gfx`: the graphics one;
+/// PC #30 / #29), so that it stays `State::bound_*`. (#667)
+unsafe fn set_pc_signature(this: *mut c_void, rs: *mut c_void, gfx: bool) {
+    let set: unsafe extern "system" fn(*mut c_void, *mut c_void) = std::mem::transmute(super::real::orig_fn(this, if gfx { 30 } else { 29 }));
+    set(this, rs);
+}
+
+/// (`real::overrides` with `XCL_REBIND_SKIP=1`) Every other SetGraphicsRootSignature /
+/// SetComputeRootSignature on a PC list goes to the PC and leaves that kind's `bound_*` root
+/// signature unknown. (#667's `external_root_signature`)
+pub(super) unsafe extern "system" fn external_root_signature<const GFX: bool>(this: *mut c_void, rs: *mut c_void) {
+    set_pc_signature(this, rs, GFX);
+    forget_bound_rs(this, GFX);
+}
+
+/// What a bind of root signature `rs` (`gfx`: the graphics one) and pipeline `pso` on `list` has
+/// to set, with `XCL_REBIND_SKIP` (`skip`): (root signature with its window views, pipeline);
+/// both are noted as bound. Off: both, and nothing noted.
+fn rebind_due(list: *mut c_void, gfx: bool, rs: usize, pso: usize, skip: bool) -> (bool, bool) {
+    if !skip {
+        return (true, true);
+    }
+    with(list, |s| {
+        let slot = if gfx { &mut s.bound_rs_gfx } else { &mut s.bound_rs_compute };
+        let rs_due = *slot != rs;
+        *slot = rs;
+        let pso_due = s.bound_pso != pso;
+        s.bound_pso = pso;
+        (rs_due, pso_due)
+    })
 }
 
 /// A recording's blocks of rewritten indirect arguments, and most bytes of them (past it, its
@@ -1702,9 +1808,11 @@ pub(super) enum Skip {
     DispatchFailed,
     /// a call put off to the submit could not be recorded there
     PutOffDropped,
+    /// quad sample mask left the draw out (`XCL_SAMPLE_MASK=1`)
+    SampleMask,
 }
 
-const SKIP_KINDS: usize = Skip::PutOffDropped as usize + 1;
+const SKIP_KINDS: usize = Skip::SampleMask as usize + 1;
 
 impl Skip {
     const ALL: [Skip; SKIP_KINDS] = [
@@ -1728,6 +1836,7 @@ impl Skip {
         Skip::GroupShape,
         Skip::DispatchFailed,
         Skip::PutOffDropped,
+        Skip::SampleMask,
     ];
 
     fn name(self) -> &'static str {
@@ -1752,6 +1861,7 @@ impl Skip {
             Skip::GroupShape => "group shape not known",
             Skip::DispatchFailed => "translated dispatch failed",
             Skip::PutOffDropped => "put-off call not recorded",
+            Skip::SampleMask => "quad sample mask",
         }
     }
 }
@@ -1988,6 +2098,8 @@ fn install_reset(
     resolution: Option<super::pso_async::PipelineResolution>,
 ) {
     let backing = native_backing(list, allocator);
+    // (a new recording keeps its first full wait: `quiet_waits`)
+    super::quiet_waits::wrote(list);
     let (old, blocks, res_bufs, res_marks, res_untracked, had_fb, old_resolution) = with(list, |s| {
         let old = std::mem::replace(&mut s.allocator, backing);
         s.arena = Default::default();
@@ -2000,6 +2112,8 @@ fn install_reset(
         s.args_gfx.clear();
         s.rs_gfx = 0;
         s.heaps = [0; 2];
+        s.quad_skip = false;
+        (s.bound_rs_compute, s.bound_rs_gfx, s.bound_pso) = (0, 0, 0);
         // (the scratch blocks are in `res_retired` already)
         (s.scratch, s.scratch_used, s.scratch_taken, s.scratch_in_args, s.record_open) = (None, 0, 0, false, None);
         s.res_high = std::mem::take(&mut s.res_need_max);
@@ -2104,6 +2218,8 @@ fn install_clear_state(
         s.args_gfx.clear();
         s.rs_gfx = 0;
         s.heaps = [0; 2];
+        s.quad_skip = false;
+        (s.bound_rs_compute, s.bound_rs_gfx, s.bound_pso) = (0, 0, 0);
         old_resolution
     });
     drop(old_resolution);
@@ -2204,6 +2320,7 @@ pub(super) fn install_prepared_split(prepared: PreparedSplit) {
         s.rs_gfx = rs_gfx;
         s.pso = pso;
         s.heaps = heaps;
+        (s.bound_rs_compute, s.bound_rs_gfx, s.bound_pso) = (0, 0, 0);
         std::mem::replace(&mut s.resolution, resolution)
     };
     drop(old_resolution);
@@ -4189,18 +4306,43 @@ struct StageBind {
 unsafe fn emit_two_pass_stage(list: &ID3D12GraphicsCommandList, stage: &StageBind, compute_pass: bool) {
     let (rs_raw, pso_raw) = (stage.rs as *mut c_void, stage.pso as *mut c_void);
     let (Some(rs), Some(pc)) = (ID3D12RootSignature::from_raw_borrowed(&rs_raw), ID3D12PipelineState::from_raw_borrowed(&pso_raw)) else { return };
+    // (ours, `XCL_REBIND_SKIP=1`: #667's cache for the two-pass stages too. A two-pass draw
+    // changes the pipeline at each pass - compute, then mesh - so its root signatures and their
+    // window views are what stays)
+    let this = list.as_raw();
+    let skip = rebind_skip();
+    let (rs_due, pso_due) = rebind_due(this, !compute_pass, stage.rs, stage.pso, skip);
     if compute_pass {
-        list.SetComputeRootSignature(rs);
+        if rs_due {
+            if skip {
+                set_pc_signature(this, rs_raw, false);
+            } else {
+                list.SetComputeRootSignature(rs);
+            }
+        }
+        // (u0 io and u1 the records change with every stage; u2..u5 stay with the root signature)
         for (k, &v) in stage.views.iter().enumerate() {
-            list.SetComputeRootUnorderedAccessView(k as u32, v);
+            if rs_due || k < 2 {
+                list.SetComputeRootUnorderedAccessView(k as u32, v);
+            }
         }
     } else {
-        list.SetGraphicsRootSignature(rs);
+        if rs_due {
+            if skip {
+                set_pc_signature(this, rs_raw, true);
+            } else {
+                list.SetGraphicsRootSignature(rs);
+            }
+        }
         for (k, &v) in stage.views.iter().enumerate() {
-            list.SetGraphicsRootUnorderedAccessView(k as u32, v);
+            if rs_due || k < 2 {
+                list.SetGraphicsRootUnorderedAccessView(k as u32, v);
+            }
         }
     }
-    list.SetPipelineState(pc);
+    if pso_due {
+        list.SetPipelineState(pc);
+    }
 }
 
 /// `XCL_RECORD_GUARD`: the record nonces (`recomp::IO_RECORD_NONCE`) of `n` two-pass commands,
@@ -4294,12 +4436,24 @@ unsafe fn native_mesh_stage(this: *mut c_void, pso: usize, tp: &super::real::Two
 }
 
 unsafe fn emit_native_mesh_stage(this: *mut c_void, list: &ID3D12GraphicsCommandList, stage: &StageBind, original: usize) {
-    let rs = stage.rs as *mut c_void;
-    list.SetGraphicsRootSignature(ID3D12RootSignature::from_raw_borrowed(&rs));
-    for (slot, va) in stage.views.into_iter().enumerate() {
-        list.SetGraphicsRootUnorderedAccessView(slot as u32, va);
+    let skip = rebind_skip();
+    let (rs_due, pso_due) = rebind_due(this, true, stage.rs, stage.pso, skip);
+    if rs_due {
+        let rs = stage.rs as *mut c_void;
+        if skip {
+            set_pc_signature(this, rs, true);
+        } else {
+            list.SetGraphicsRootSignature(ID3D12RootSignature::from_raw_borrowed(&rs));
+        }
     }
-    super::real::bind_pipeline_exact(this, original, stage.pso);
+    for (slot, va) in stage.views.into_iter().enumerate() {
+        if rs_due || slot < 2 {
+            list.SetGraphicsRootUnorderedAccessView(slot as u32, va);
+        }
+    }
+    if pso_due {
+        super::real::bind_pipeline_exact(this, original, stage.pso);
+    }
 }
 
 /// The pass that rewrites a two-pass ExecuteIndirect's arguments, on XCL's ABI: u0 = `count`,
@@ -4671,6 +4825,12 @@ pub(super) unsafe extern "system" fn dispatch_mesh(this: *mut c_void, x: u32, y:
         count_skip(DRAWS_SKIPPED, Skip::NoPipeline);
         return;
     };
+    if quad_skipped(this) {
+        super::quad_mask::note_skipped();
+        mesh_work(this, super::targets::SKIPPED);
+        count_skip(DRAWS_SKIPPED, Skip::SampleMask);
+        return;
+    }
     let tp = match draw_pipeline(pso, bound_unbuilt) {
         DrawPipeline::TwoPass(tp) => Some(tp),
         DrawPipeline::StandIn => {
@@ -4949,6 +5109,13 @@ unsafe fn execute_indirect_snapshot(
         count_indirect_skip(dispatches, Skip::NoPipeline);
         return;
     };
+    // (`XCL_SAMPLE_MASK=1`: draws the console's quad sample mask leaves out, `quad_mask`)
+    if !dispatches && quad_skipped(this) {
+        super::quad_mask::note_skipped();
+        ei_work(this, dispatches, super::targets::SKIPPED);
+        count_indirect_skip(dispatches, Skip::SampleMask);
+        return;
+    }
     // where the commands are in unified memory (a console buffer's offsets are the title's)
     let commands_at = super::real::console_buffer(args).map(|(p, n)| (p + args_off as usize, n.saturating_sub(args_off as usize)));
     let count_at = super::real::console_buffer(count_buf).filter(|&(_, n)| count_off as usize + 4 <= n).map(|(p, _)| p + count_off as usize);
@@ -5643,6 +5810,12 @@ unsafe fn graphics_bound(this: *mut c_void) -> Option<(ID3D12GraphicsCommandList
         count_skip(DRAWS_SKIPPED, Skip::NoPipeline);
         return None;
     };
+    if quad_skipped(this) {
+        super::quad_mask::note_skipped();
+        super::targets::note_draw(this, super::targets::SKIPPED);
+        count_skip(DRAWS_SKIPPED, Skip::SampleMask);
+        return None;
+    }
     if !super::real::is_translated_graphics(real) {
         // A finished two-pass MS/GS pipeline is a PC mesh shader pipeline (MS+PS) registered in
         // TWO_PASS rather than TRANSLATED_GRAPHICS. Binding the title's graphics RS and issuing
@@ -6658,12 +6831,46 @@ pub(super) struct Bound {
 
 /// The binding a bind on XCL's ABI made, set on `list` (`this`) again.
 pub(super) unsafe fn rebind(this: *mut c_void, list: &ID3D12GraphicsCommandList, b: &Bound, gfx: bool) {
-    set_abi_roots(list, b, gfx);
-    // (past the hook of a title's SetPipelineState: the pipeline was resolved at the bind)
-    super::real::bind_pipeline_exact(this, b.original, b.pso.as_raw() as usize);
+    let (rs, pso) = (b.rs.as_raw() as usize, b.pso.as_raw() as usize);
+    let skip = rebind_skip();
+    let (rs_due, pso_due) = rebind_due(this, gfx, rs, pso, skip);
+    if gfx {
+        if rs_due {
+            if skip {
+                set_pc_signature(this, b.rs.as_raw(), true);
+            } else {
+                list.SetGraphicsRootSignature(&b.rs);
+            }
+        }
+        // (u0 io and u1 res change with every bind; u2..u5, the memory windows, stay with the
+        // root signature)
+        for (k, v) in b.views.iter().enumerate() {
+            if rs_due || k < 2 {
+                list.SetGraphicsRootUnorderedAccessView(k as u32, *v);
+            }
+        }
+    } else {
+        if rs_due {
+            if skip {
+                set_pc_signature(this, b.rs.as_raw(), false);
+            } else {
+                list.SetComputeRootSignature(&b.rs);
+            }
+        }
+        for (k, v) in b.views.iter().enumerate() {
+            if rs_due || k < 2 {
+                list.SetComputeRootUnorderedAccessView(k as u32, *v);
+            }
+        }
+    }
+    if pso_due {
+        // (past the hook of a title's SetPipelineState: the pipeline was resolved at the bind)
+        super::real::bind_pipeline_exact(this, b.original, pso);
+    }
 }
 
 /// A bind's root signature and its six root views (`io`, res, the four memory windows)
+#[allow(dead_code)]
 unsafe fn set_abi_roots(list: &ID3D12GraphicsCommandList, b: &Bound, gfx: bool) {
     if gfx {
         list.SetGraphicsRootSignature(&b.rs);
@@ -12097,5 +12304,58 @@ void ms(uint3 g : SV_GroupID) { o.Store((v * 16u + g.x) * 4u, rec.Load(g.x * 4u)
             assert_eq!(TWO_PASS[TP_REFUSED].load(Ordering::Relaxed), refused_before);
             assert_eq!(TWO_PASS[TP_SHRUNK].load(Ordering::Relaxed), shrunk_before);
         }
+    }
+
+    /// `XCL_REBIND_SKIP` (port of xcl-dev/xcl#667, with the two-pass & native mesh stages): a bind
+    /// sets no root signature (nor its window views) and no pipeline the list has from the bind
+    /// before it; what differs is set. Every path that may change them makes the next bind set
+    /// them again: a root signature set elsewhere (the hooks, `forget_bound_rs`), an ExecuteBundle
+    /// and internal resets (`clear_pc_bindings`), Reset, ClearState, a split's next segment; a
+    /// pipeline set elsewhere is what the list has then (`bound_pso_is`). Off: everything every
+    /// time.
+    #[test]
+    fn rebind_leaves_what_the_list_has_and_each_change_makes_it_set_again() {
+        let (list, next) = (0x7E57_C300usize as *mut c_void, 0x7E57_C310usize as *mut c_void);
+        let (rs_a, rs_b, pso_a, pso_b) = (0xA0usize, 0xB0usize, 0xA1usize, 0xB1usize);
+        reset(list, 0x7E57_C400, 0);
+        assert_eq!(rebind_due(list, true, rs_a, pso_a, false), (true, true), "off");
+        assert_eq!(rebind_due(list, true, rs_a, pso_a, false), (true, true), "off: today's calls every time");
+        assert_eq!(rebind_due(list, true, rs_a, pso_a, true), (true, true), "the first bind");
+        assert_eq!(rebind_due(list, true, rs_a, pso_a, true), (false, false), "identical: skipped");
+        assert_eq!(rebind_due(list, true, rs_a, pso_b, true), (false, true), "another pipeline");
+        assert_eq!(rebind_due(list, true, rs_b, pso_b, true), (true, false), "another root signature");
+        assert_eq!(rebind_due(list, false, rs_b, pso_b, true), (true, false));
+        assert_eq!(rebind_due(list, false, rs_b, pso_a, true), (false, true));
+        assert_eq!(rebind_due(list, true, rs_b, pso_b, true), (false, true));
+        let set_again = |what: &str| {
+            assert_eq!(rebind_due(list, true, rs_b, pso_b, true), (true, true), "after {what}");
+            assert_eq!(rebind_due(list, false, rs_b, pso_b, true), (true, false), "after {what} (compute)");
+            assert_eq!(rebind_due(list, true, rs_b, pso_b, true), (false, false));
+        };
+        clear_pc_bindings(list);
+        set_again("an ExecuteBundle or an own pass");
+        clear_state(list, 0);
+        set_again("ClearState");
+        reset(list, 0x7E57_C401, 0);
+        set_again("Reset");
+        forget_bound_rs(list, true);
+        assert_eq!(rebind_due(list, true, rs_b, pso_b, true), (true, false), "a graphics root signature set elsewhere");
+        assert_eq!(rebind_due(list, false, rs_b, pso_b, true), (false, false), "the compute one stays");
+        forget_bound_rs(list, false);
+        assert_eq!(rebind_due(list, false, rs_b, pso_b, true), (true, false), "a compute root signature set elsewhere");
+        bound_pso_is(list, pso_a);
+        assert_eq!(rebind_due(list, true, rs_b, pso_b, true), (false, true), "a pipeline set elsewhere");
+        bound_pso_is(list, pso_b);
+        assert_eq!(rebind_due(list, true, rs_b, pso_b, true), (false, false), "the same one");
+        rebind_due(next, true, rs_a, pso_a, true);
+        inherit_for_split(list, next, 0x7E57_C402);
+        assert_eq!(rebind_due(next, true, rs_a, pso_a, true), (true, true), "a split's next segment");
+        let none = 0x7E57_C3F0usize as *mut c_void;
+        clear_pc_bindings(none);
+        bound_pso_is(none, pso_a);
+        forget_bound_rs(none, true);
+        assert!(STATES.get(none as usize).is_none(), "no entry made");
+        forget(list);
+        forget(next);
     }
 }
