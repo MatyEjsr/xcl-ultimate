@@ -32,6 +32,37 @@ XCL is a compatibility layer that runs Xbox Series X|S (GDK) games you own on a 
 
 <p align="center"><img src="assets/readme/divider.svg" width="100%" alt=""></p>
 
+## Fork: `xcl-ultimate`
+
+This repository is a performance- and stability-tuned fork of upstream [**XCL**](https://github.com/xcl-dev/xcl) (`ee7996ade6b8153f748a42232e81502edbb411f0`, **GPL-3.0-or-later**, see [`LICENSE`](LICENSE) and [`THIRD_PARTY.md`](THIRD_PARTY.md)), aimed at NVIDIA GPUs with Resizable BAR while keeping upstream memory optimizations (`XCL_NATIVE_MESH`, `XCL_NATIVE_WAVE32`, `XCL_NATIVE_BARRIER`, `XCL_GPU_DETILE`, `XCL_LOOK_OVERLAP`, and the VRAM Governor).
+
+### Ported Changes & Optimizations
+
+| Feature | Env Switch | Upstream Source | Notes |
+|---|---|---|---|
+| Quiet waits elision | `XCL_QUIET_WAITS=1` | [`austinayers/xcl`](https://codeberg.org/austinayers/xcl) (`7f04c0b7`) / [`VIctory-Hydra`](https://github.com/ToLIManl/VIctory-Hydra) (`60d36c7`, GPL-3.0-or-later) | Skips redundant full waits when nothing was recorded since the last one. |
+| Quad sample-mask culling | `XCL_SAMPLE_MASK=1` | [`austinayers/xcl`](https://codeberg.org/austinayers/xcl) (`7f04c0b7`) / [`VIctory-Hydra`](https://github.com/ToLIManl/VIctory-Hydra) (`60d36c7`, GPL-3.0-or-later) | Tracks `OMSetSampleMaskX` per list and skips draws leaving out the quad's first pixel (`Skip::SampleMask`). |
+| Redundant rebind skip | `XCL_REBIND_SKIP=1` | [`ProjectPhoenix`](https://github.com/Jockerino/ProjectPhoenix) (`844c2293`, GPL-3.0-or-later, #667) | Avoids rebinding identical root signatures/PSOs on a command list; extended in this fork to compose safely with `emit_native_mesh_stage` (`XCL_NATIVE_MESH=1`). |
+| Early depth-stencil propagation (opt-in) | `XCL_EARLY_DEPTH=1` | [`austinayers/xcl`](https://codeberg.org/austinayers/xcl) (`7f04c0b7`) / [`VIctory-Hydra`](https://github.com/ToLIManl/VIctory-Hydra) (`60d36c7`, GPL-3.0-or-later) | Propagates console `DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER` to `[earlydepthstencil]` / DXIL `ForceEarlyDepthStencil` with isolated cache key `xcl-early-depth-1`. **Default OFF / experimental**: can trigger `0x887a0006` (`DEVICE_HUNG`) on RTX 30-series under heavy world streaming. |
+| Release LTO profile | `[profile.release-lto]` | [`Cargo.toml`](Cargo.toml) | Thin LTO with `codegen-units = 1` (and optional `RUSTFLAGS="-C target-cpu=native"`). |
+
+### Building & Tuned Launch
+
+```powershell
+# Recommended release-lto build (add $env:RUSTFLAGS = '-C target-cpu=native' for your CPU)
+cargo build --locked --profile release-lto -p xcl --bin xcl
+
+# Install 2048 MB NVIDIA DRS shader heap once from an elevated prompt
+.\target\release-lto\xcl.exe nvprofile install --mb 2048
+
+# Launch an unpacked title you own with the verified NVIDIA tuning preset
+.\scripts\launch-nvidia-tuned.ps1 -Game 'X:\Path\To\UnpackedGame\game.exe' -Mode performance
+```
+
+See [`scripts/launch-nvidia-tuned.ps1`](scripts/launch-nvidia-tuned.ps1) for available parameters (`-Mode performance|quality`, `-FpsCap`, `-DataRoot`, `-DxilCache`, `-DxcDir`, `-Prepare`, `-DisableNativeMesh`, `-EarlyDepth`).
+
+<p align="center"><img src="assets/readme/divider.svg" width="100%" alt=""></p>
+
 ## Games
 
 | Game | State | What works | Limits |

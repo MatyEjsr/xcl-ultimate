@@ -11,3 +11,8 @@ license = "GPL-3.0-or-later"
 # resolved to functions, files, and lines without a separate diagnostic build.
 [profile.release]
 debug = 2
+
+[profile.release-lto]
+inherits = "release"
+lto = "thin"
+codegen-units = 1
