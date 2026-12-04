@@ -57,7 +57,7 @@ XCL is a compatibility layer that runs Xbox Series X|S (GDK) games you own on a 
 | **Series S (`lockhart`) warm** | `EarlyDepth` OFF, default preset (180 s) | **`0` / `NONE`** | **`0.60`** | `45.0%` / `100%` | **`8 849 MiB`** | **`1 513`** (`65 ms` wait) |
 | Series S (`lockhart`) + `XCL_EARLY_DEPTH=1` warm | Experimental opt-in | **`0x887a0006` hang at `167.6 s`** | `0.60` | `61.4%` / `100%` | `9 063 MiB` | `1 596` |
 
-The included GUI launcher (`scripts/Play-XCL-Ultimate.cmd`) no longer forces a console profile: it opens XCL's built-in menu (Run again / Choose a game…, then **Xbox Series X** or **Series S**), keeps upstream default render quality, and speeds up first-run shader preparation (`XCL_PIPELINE_MAX_KB=512`, `XCL_PREPARE_WORKERS=4`, `XCL_PRELOAD_MAX_S=180`) so multi-MB megashaders compile via fast split dispatch-chain pieces without exhausting 32 GB RAM. On an RTX 3090-class GPU, choose **Xbox Series X**. `scripts/launch-nvidia-tuned.ps1 -Mode performance` keeps the benchmarked `lockhart` preset above, with `XCL_EARLY_DEPTH=0`.
+The included GUI launcher (`scripts/Play-XCL-Ultimate.cmd`) no longer forces a console profile: it opens XCL's built-in menu (Run again / Choose a game…, then **Xbox Series X** or **Series S**), keeps upstream default render quality, and automatically detects your PC's CPU thread count and RAM size to tune first-run shader preparation (`XCL_PREPARE_WORKERS`, `XCL_PIPELINE_MAX_KB`, `XCL_PRELOAD_MAX_S`) so multi-MB megashaders compile via fast split dispatch-chain pieces without exhausting RAM. On an RTX 3090-class GPU, choose **Xbox Series X** (or **Xbox Series S** for lower VRAM use). `scripts/launch-nvidia-tuned.ps1 -Mode performance` keeps the benchmarked `lockhart` preset above, with `XCL_EARLY_DEPTH=0` and the same hardware auto-scaling.
 
 ### Building & Tuned Launch
 
@@ -72,9 +72,21 @@ cargo build --locked --profile release-lto -p xcl --bin xcl
 .\scripts\launch-nvidia-tuned.ps1 -Game 'X:\Path\To\UnpackedGame\game.exe' -Mode performance
 
 # Or double-click scripts\Play-XCL-Ultimate.cmd to open XCL's built-in GUI menu (game picker + Series X / Series S choice), or drag-and-drop a game exe onto it
+# Inspect auto-detected values on your system without launching:
+cmd /c .\scripts\Play-XCL-Ultimate.cmd --print-env
 ```
 
-See [`scripts/launch-nvidia-tuned.ps1`](scripts/launch-nvidia-tuned.ps1) (`-Mode performance|quality` via `XCL_DEVICE_TYPE`, `-FpsCap`, `-DataRoot`, `-DxilCache`, `-DxcDir`, `-Prepare`, `-DisableNativeMesh`, `-EarlyDepth`) and [`scripts/Play-XCL-Ultimate.cmd`](scripts/Play-XCL-Ultimate.cmd) (GUI menu, upstream render defaults + fast shader preload).
+See [`scripts/launch-nvidia-tuned.ps1`](scripts/launch-nvidia-tuned.ps1) (`-Mode performance|quality` via `XCL_DEVICE_TYPE`, `-FpsCap`, `-DataRoot`, `-DxilCache`, `-DxcDir`, `-Prepare`, `-DisableNativeMesh`, `-EarlyDepth`) and [`scripts/Play-XCL-Ultimate.cmd`](scripts/Play-XCL-Ultimate.cmd) (GUI menu, upstream render defaults + hardware-adaptive preload).
+
+#### Automatic CPU & RAM Scaling
+
+Both `Play-XCL-Ultimate.cmd` and `launch-nvidia-tuned.ps1` detect logical CPU threads and physical RAM at startup (every value can still be overridden beforehand via environment variables):
+
+| System Tier (Examples) | `XCL_PREPARE_WORKERS` | `XCL_PIPELINE_MAX_KB` | `XCL_PRELOAD_MAX_S` |
+|---|---|---|---|
+| 8–16 GB RAM (e.g. 4T / 8 GB → `1`, 12T / 16 GB → `4`) | `1`–`4` | `96` | `90`–`120` |
+| 24–32 GB RAM (e.g. 8T / 32 GB → `7`, 16T / 32 GB → `8`) | `6`–`8` | `128` | `60` |
+| 48–64+ GB RAM (e.g. 24T / 48 GB → `13`, 32T / 64 GB → `16`) | up to `16` | `192` | `60` |
 
 <p align="center"><img src="assets/readme/divider.svg" width="100%" alt=""></p>
 

@@ -59,31 +59,52 @@ if (-not [string]::IsNullOrWhiteSpace($DataRoot))  { $env:XCL_DATA_ROOT  = $Data
 if (-not [string]::IsNullOrWhiteSpace($DxilCache)) { $env:XCL_DXIL_CACHE = $DxilCache }
 if (-not [string]::IsNullOrWhiteSpace($DxcDir))    { $env:XCL_DXC_DIR    = $DxcDir }
 
+$logicalCpus = [Environment]::ProcessorCount
+$ramGb = 16
+try {
+    $ramGb = [int][Math]::Round((Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).TotalPhysicalMemory / 1GB)
+} catch {}
+
+$cpuReserve = if ($logicalCpus -ge 16) { 2 } else { 1 }
+$cw = [Math]::Max(1, [Math]::Min(16, $logicalCpus - $cpuReserve))
+$rw = [Math]::Max(1, [Math]::Min(16, [int][Math]::Floor(($ramGb - 2) / 3.5)))
+$prepWorkers = [Math]::Min($cw, $rw)
+$maxKb = if ($ramGb -lt 20) { 96 } elseif ($ramGb -ge 48) { 192 } else { 128 }
+$maxS = if ($prepWorkers -le 2) { 120 } elseif ($prepWorkers -le 4) { 90 } else { 60 }
+
+$compileSlots = [Math]::Max(2, [Math]::Min(8, [int][Math]::Floor($logicalCpus / 2)))
+if ($ramGb -lt 20) { $compileSlots = [Math]::Min($compileSlots, 2) }
+$copyThreads = [Math]::Max(2, [Math]::Min(8, $logicalCpus - 2))
+
+if (-not $env:XCL_PIPELINE_MAX_KB) { $env:XCL_PIPELINE_MAX_KB = "$maxKb" }
+if (-not $env:XCL_PREPARE_WORKERS) { $env:XCL_PREPARE_WORKERS = "$prepWorkers" }
+if (-not $env:XCL_PRELOAD_MAX_S)   { $env:XCL_PRELOAD_MAX_S   = "$maxS" }
+
 $env:XCL_HOST                        = ''
 $env:XCL_DEVICE_TYPE                 = $deviceType
 $env:XCL_NETWORK                     = '0'
 $env:XCL_FRAME_INTERVAL_US           = "$frameIntervalUs"
 $env:XCL_PREPARE                     = if ($Prepare) { '1' } else { '0' }
 $env:XCL_PSO_AHEAD                   = '0'
-$env:XCL_HUGE_PSO_CONCURRENCY        = '4'
-$env:XCL_HUGE_PSO_WANTED_CONCURRENCY = '4'
-$env:XCL_PSO_WANTED_WORKERS          = '4'
-$env:XCL_DRIVER_AT_ONCE              = '4'
+$env:XCL_HUGE_PSO_CONCURRENCY        = "$compileSlots"
+$env:XCL_HUGE_PSO_WANTED_CONCURRENCY = "$compileSlots"
+$env:XCL_PSO_WANTED_WORKERS          = "$compileSlots"
+$env:XCL_DRIVER_AT_ONCE              = "$compileSlots"
 $env:XCL_PSO_DISK_CACHE              = '1'
 $env:XCL_PSO_DISK_CACHE_MIN_MS       = '10'
 $env:XCL_SPARSE_HOLE_CHECK           = '1'
 $env:XCL_DSTORAGE_FILE_IO            = '1'
 $env:XCL_NATIVE_MESH                 = if ($DisableNativeMesh) { '0' } else { '1' }
 $env:XCL_LOOK_SKIP                   = '1'
-$env:XCL_LOOK_AHEAD                  = '4'
+$env:XCL_LOOK_AHEAD                  = "$compileSlots"
 $env:XCL_SMALL_TEXTURES              = '1'
-$env:XCL_COPY_THREADS                = '6'
+$env:XCL_COPY_THREADS                = "$copyThreads"
 $env:XCL_QUIET_WAITS                 = '1'
 $env:XCL_SAMPLE_MASK                 = '1'
 $env:XCL_REBIND_SKIP                 = '1'
 $env:XCL_EARLY_DEPTH                 = if ($EarlyDepth) { '1' } else { '0' }
 
-Write-Host "Launching via XCL Ultimate ($Mode -> $deviceType, FpsCap=$FpsCap [$frameIntervalUs us], NativeMesh=$($env:XCL_NATIVE_MESH), Prepare=$($env:XCL_PREPARE), EarlyDepth=$($env:XCL_EARLY_DEPTH))"
+Write-Host "Launching via XCL Ultimate ($Mode -> $deviceType, HW=${logicalCpus}T/${ramGb}GB, Workers=$($env:XCL_PREPARE_WORKERS), MaxDXIL=$($env:XCL_PIPELINE_MAX_KB)KB, CompileSlots=$compileSlots, CopyThreads=$copyThreads, FpsCap=$FpsCap [$frameIntervalUs us], NativeMesh=$($env:XCL_NATIVE_MESH), Prepare=$($env:XCL_PREPARE), EarlyDepth=$($env:XCL_EARLY_DEPTH))"
 
 & $Xcl run $Game
 exit $LASTEXITCODE
