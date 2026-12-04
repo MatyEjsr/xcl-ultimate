@@ -59,6 +59,8 @@ if (-not [string]::IsNullOrWhiteSpace($DataRoot))  { $env:XCL_DATA_ROOT  = $Data
 if (-not [string]::IsNullOrWhiteSpace($DxilCache)) { $env:XCL_DXIL_CACHE = $DxilCache }
 if (-not [string]::IsNullOrWhiteSpace($DxcDir))    { $env:XCL_DXC_DIR    = $DxcDir }
 
+$env:XCL_HOST                        = ''
+$env:XCL_DEVICE_TYPE                 = $deviceType
 $env:XCL_NETWORK                     = '0'
 $env:XCL_FRAME_INTERVAL_US           = "$frameIntervalUs"
 $env:XCL_PREPARE                     = if ($Prepare) { '1' } else { '0' }
@@ -83,5 +85,5 @@ $env:XCL_EARLY_DEPTH                 = if ($EarlyDepth) { '1' } else { '0' }
 
 Write-Host "Launching via XCL Ultimate ($Mode -> $deviceType, FpsCap=$FpsCap [$frameIntervalUs us], NativeMesh=$($env:XCL_NATIVE_MESH), Prepare=$($env:XCL_PREPARE), EarlyDepth=$($env:XCL_EARLY_DEPTH))"
 
-& $Xcl run --device-type $deviceType $Game
+& $Xcl run $Game
 exit $LASTEXITCODE

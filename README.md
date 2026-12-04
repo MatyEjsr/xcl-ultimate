@@ -57,9 +57,11 @@ cargo build --locked --profile release-lto -p xcl --bin xcl
 
 # Launch an unpacked title you own with the verified NVIDIA tuning preset
 .\scripts\launch-nvidia-tuned.ps1 -Game 'X:\Path\To\UnpackedGame\game.exe' -Mode performance
+
+# Or double-click / drag-and-drop onto scripts\Play-XCL-Ultimate.cmd to open the XCL GUI picker
 ```
 
-See [`scripts/launch-nvidia-tuned.ps1`](scripts/launch-nvidia-tuned.ps1) for available parameters (`-Mode performance|quality`, `-FpsCap`, `-DataRoot`, `-DxilCache`, `-DxcDir`, `-Prepare`, `-DisableNativeMesh`, `-EarlyDepth`).
+See [`scripts/launch-nvidia-tuned.ps1`](scripts/launch-nvidia-tuned.ps1) (`-Mode performance|quality` via `XCL_DEVICE_TYPE`, `-FpsCap`, `-DataRoot`, `-DxilCache`, `-DxcDir`, `-Prepare`, `-DisableNativeMesh`, `-EarlyDepth`) and [`scripts/Play-XCL-Ultimate.cmd`](scripts/Play-XCL-Ultimate.cmd).
 
 <p align="center"><img src="assets/readme/divider.svg" width="100%" alt=""></p>
 
