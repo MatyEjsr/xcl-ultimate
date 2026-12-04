@@ -5695,7 +5695,13 @@ static uint xcl_cap = 1u << 16;
                 if !self.ps_writes_mask && !ps.outputs.iter().any(|e| matches!(e.system_value, 64 | 65 | 67 | 68)) {
                     h.push_str("    float4 xcl_unused : SV_Target7;\n");
                 }
-                h.push_str("};\nXclOut main(XclIn xi)\n{\n    XclOut xo = (XclOut)0;\n");
+                h.push_str("};\n");
+                // `XCL_EARLY_DEPTH=1`: the console tests depth before this program (`early_depth`,
+                // after VIctory-Hydra 60d36c7 / austinayers/xcl 7f04c0b7, GPL-3.0-or-later)
+                if super::early_depth::given(self.opt.ps_db_shader_control, &ps.outputs) {
+                    h.push_str("[earlydepthstencil]\n");
+                }
+                h.push_str("XclOut main(XclIn xi)\n{\n    XclOut xo = (XclOut)0;\n");
                 if self.ps_writes_mask {
                     h.push_str("    xo.xcl_mask = 0xFFFFFFFFu;\n");
                 }

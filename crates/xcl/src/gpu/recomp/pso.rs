@@ -444,8 +444,14 @@ mod translated {
         // `XCL_PS_SKIP_RUN_THROUGH`: pixel shaders run through execz skips with EXEC 0 (on NVIDIA by default)
         let id = ps_skip_tagged(id, Backend::current() == Backend::DirectAll && crate::gpu::dxil::kernel::ps_skip_run_through());
         // `XCL_PER_LANE=1` (direct compute only): its entries under their own identity
-        if Backend::current() != Backend::Hlsl && crate::gpu::recomp::lower_dxil::enabled() {
+        let id = if Backend::current() != Backend::Hlsl && crate::gpu::recomp::lower_dxil::enabled() {
             identity_for(&id.to_string(), concat!("xcl-per-lane-", env!("XCL_PER_LANE_SOURCE_ID")))
+        } else {
+            id
+        };
+        // `XCL_EARLY_DEPTH=1`, both translators (`recomp::early_depth`)
+        if crate::gpu::recomp::early_depth::wanted() {
+            identity_for(&id.to_string(), "xcl-early-depth-1")
         } else {
             id
         }
@@ -1465,13 +1471,17 @@ fn direct_graphics(blob: &[u8], stage: Stage, sampler_base: u32, windows: u32, s
         (Mode::Pixel(ps), Stage::PixelPacked) => crate::gpu::dxil::kernel::Entry::PixelPacked(ps.clone()),
         _ => return Err("the shader stage does not match its slot in the PSO".into()),
     };
-    let k = crate::gpu::dxil::kernel::translate_entry_rodata_rt32(
-        code,
-        o,
-        entry,
-        &f.rodata(p),
-        if matches!(stage, Stage::Pixel | Stage::PixelPacked) { rt32_mask } else { 0 },
-    )?;
+    let pixel = matches!(stage, Stage::Pixel | Stage::PixelPacked);
+    let early_db = if pixel { super::early_depth::for_fssm(&f.data) } else { 0 };
+    let k = super::early_depth::with_db_shader_control(early_db, || {
+        crate::gpu::dxil::kernel::translate_entry_rodata_rt32(
+            code,
+            o,
+            entry,
+            &f.rodata(p),
+            if pixel { rt32_mask } else { 0 },
+        )
+    })?;
     dump_direct(blob, &k.dxil);
     Ok(Compiled { dispatch_chain: None, dxil: k.dxil, samplers: k.static_samplers, dispatch_remap: None })
 }
@@ -1517,7 +1527,8 @@ pub(crate) fn console_translation_with(blob: &[u8], stage: Stage, sampler_base: 
     };
     let p = f.programs.first().ok_or("FSSM without a program")?;
     let code = &f.data[p.offset..p.offset + p.len];
-    let t = translate(code, &Options { mode, wave64: super::fssm_wave64(f, code), split_wave64, static_sampler_base: sampler_base, mem_windows: windows, rodata: f.rodata(p), no_remap, ps_rt32_mask: rt32_mask, ..Default::default() })?;
+    let ps_db_shader_control = if matches!(mode, Mode::Pixel(_)) { super::early_depth::for_fssm(&f.data) } else { 0 };
+    let t = translate(code, &Options { mode, wave64: super::fssm_wave64(f, code), split_wave64, static_sampler_base: sampler_base, mem_windows: windows, rodata: f.rodata(p), no_remap, ps_rt32_mask: rt32_mask, ps_db_shader_control, ..Default::default() })?;
     if !t.complete() {
         let missing: Vec<&String> = t.unsupported.keys().collect();
         return Err(format!("incomplete translation, missing: {missing:?}"));

@@ -483,6 +483,8 @@ fn translate_entry_with(
     let idioms = super::idioms::IDIOMS_IN_TEST.with(|c| c.get());
     #[cfg(test)]
     let precise = crate::gpu::recomp::x64_masks::PRECISE_IN_TEST.with(|c| c.get());
+    // (`XCL_EARLY_DEPTH`: the console's DB_SHADER_CONTROL of the pixel shader being translated)
+    let early_db = crate::gpu::recomp::early_depth::db_here();
     let hook = TRANSLATE_HOOK.get().copied();
     let start = std::time::Instant::now();
     let (kernel, cpu) = spawn_translator("xcl-dxil-translate", move || {
@@ -496,7 +498,9 @@ fn translate_entry_with(
             super::idioms::IDIOMS_IN_TEST.with(|c| c.set(idioms));
             #[cfg(test)]
             crate::gpu::recomp::x64_masks::PRECISE_IN_TEST.with(|c| c.set(precise));
-            let kernel = translate_on_this_thread(&code, o, entry, compact, nest, rodata, ps_rt32_mask);
+            let kernel = crate::gpu::recomp::early_depth::with_db_shader_control(early_db, || {
+                translate_on_this_thread(&code, o, entry, compact, nest, rodata, ps_rt32_mask)
+            });
             (kernel, hook.map(|h| (h.thread_cpu)()))
         })
         .map_err(|e| format!("translator thread: {e}"))?
@@ -1399,7 +1403,16 @@ impl Lw {
             && (self.lds.is_none() || total == 32);
         let c = if matches!(stage, Stage::Vertex | Stage::Pixel) {
             let g = self.gfx.take().ok_or("graphics entry without graphics I/O")?;
-            let info = if stage == Stage::Pixel { super::graphics::StageInfo::Pixel { early_depth_stencil: false } } else { super::graphics::StageInfo::Vertex };
+            // `XCL_EARLY_DEPTH=1`: the console tests depth before this program (`recomp::early_depth`,
+            // after VIctory-Hydra 60d36c7 / austinayers/xcl 7f04c0b7, GPL-3.0-or-later)
+            let early_depth_stencil = g.ps.as_ref().is_some_and(|ps| {
+                crate::gpu::recomp::early_depth::given(crate::gpu::recomp::early_depth::db_here(), &ps.outputs)
+            });
+            let info = if stage == Stage::Pixel {
+                super::graphics::StageInfo::Pixel { early_depth_stencil }
+            } else {
+                super::graphics::StageInfo::Vertex
+            };
             self.s.try_finish_graphics(g.io, info)
         } else if limit > 0 && (native_w32 || split_tid.is_some()) && hw == 32 {
             self.s.m.optimize();
