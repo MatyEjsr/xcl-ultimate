@@ -46,7 +46,7 @@ XCL is a compatibility layer that runs Xbox Series X|S (GDK) games you own on a 
 | Quad sample-mask culling | `XCL_SAMPLE_MASK=1` | [`austinayers/xcl`](https://codeberg.org/austinayers/xcl) (`7f04c0b7`) / [`VIctory-Hydra`](https://github.com/ToLIManl/VIctory-Hydra) (`60d36c7`, GPL-3.0-or-later) | Tracks `OMSetSampleMaskX` per list and skips draws leaving out the quad's first pixel (`Skip::SampleMask`). |
 | Redundant rebind skip | `XCL_REBIND_SKIP=1` | [`ProjectPhoenix`](https://github.com/Jockerino/ProjectPhoenix) (`844c2293`, GPL-3.0-or-later, #667) | Avoids rebinding identical root signatures/PSOs on a command list; extended in this fork to compose safely with `emit_native_mesh_stage` (`XCL_NATIVE_MESH=1`). |
 | Early depth-stencil propagation (opt-in) | `XCL_EARLY_DEPTH=1` | [`austinayers/xcl`](https://codeberg.org/austinayers/xcl) (`7f04c0b7`) / [`VIctory-Hydra`](https://github.com/ToLIManl/VIctory-Hydra) (`60d36c7`, GPL-3.0-or-later) | Propagates console `DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER` to `[earlydepthstencil]` / DXIL `ForceEarlyDepthStencil` with isolated cache key `xcl-early-depth-1`. **Default OFF / experimental** (see benchmark table below). |
-| Release LTO profile | `[profile.release-lto]` | [`Cargo.toml`](Cargo.toml) | Thin LTO with `codegen-units = 1` (built with `RUSTFLAGS="-C target-cpu=native"`). |
+| Release LTO profile | `[profile.release-lto]` | [`Cargo.toml`](Cargo.toml) | Thin LTO with `codegen-units = 1` (avoid `-C target-cpu=native` on AVX-512 CPUs due to an LLVM `vpgatherdd` codegen bug; use default `target-cpu` or `-C target-feature=-avx512f`). |
 
 ### RTX 3090 Verification Summary (180–240 s Runs, "A Newer Retail Game")
 
@@ -62,7 +62,7 @@ The included GUI launcher (`scripts/Play-XCL-Ultimate.cmd`) no longer forces a c
 ### Building & Tuned Launch
 
 ```powershell
-# Recommended release-lto build (add $env:RUSTFLAGS = '-C target-cpu=native' for your CPU)
+# Recommended release-lto build (avoid -C target-cpu=native on AVX-512 CPUs; default x64 target is fastest & crash-free)
 cargo build --locked --profile release-lto -p xcl --bin xcl
 
 # Install 2048 MB NVIDIA DRS shader heap once from an elevated prompt
