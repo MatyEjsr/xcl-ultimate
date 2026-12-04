@@ -1,0 +1,2723 @@
+//! Console unified memory (UMA). On the console CPU and GPU share memory and shaders reach
+//! it through plain addresses in SGPRs. XCL keeps the title's graphics memory in regions
+//! that D3D12 can open as heaps (`ID3D12Device3::OpenExistingHeapFromAddress`), so the GPU
+//! works on them directly.
+//!
+//! A heap is smaller than 4 GiB, so memory is split into windows at `base + k · 4 GiB`.
+//! The aperture has 4 windows by default and can grow to 8 or 16 with heap-backed shaders
+//! (`XCL_HEAP_WINDOWS=1` + `XCL_UMA_WINDOWS=8|16`). The base is aligned to the aperture size,
+//! so shaders compute the window index from `(address >> 32) - (base >> 32)` and the byte
+//! offset from the low 32 bits. Allocations never straddle windows. With 16 windows, 6 of them
+//! hold GPU views of the title's CPU memory (`Uma::view_reserve`), memory only the GPU reaches.
+//!
+//! Measured on Windows 11 + RX 9070 (2026-11-20): the heap must cover a fully committed
+//! `VirtualAlloc` allocation (a reservation with partial commit is rejected); up to
+//! 4095 MiB works (exactly 4 GiB is rejected), opening 4 GiB takes ~0.5 s.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+use crate::hle::vm_stats::os::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE};
+
+/// VirtualAlloc: track CPU writes (GetWriteWatch)
+const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+/// allocation granularity (as VirtualAlloc)
+pub const GRAIN: usize = 0x1_0000;
+/// largest region D3D12 opens as a heap
+pub const MAX_SIZE: usize = (4096 << 20) - GRAIN;
+/// distance between windows
+pub const WINDOW: usize = 1 << 32;
+/// Legacy layout and the number of memory UAVs in the ABI root signature.
+pub const MAX_WINDOWS: usize = 4;
+/// Maximum number of windows addressable through the shared descriptor heap (`XCL_HEAP_WINDOWS=1`).
+pub const MAX_HEAP_WINDOWS: usize = 16;
+
+/// Maximum sparse VRAM windows reserved in the 4- and 8-window runtime layouts (3 × 4 GiB = 12 GiB VA).
+/// Keeping sparse VA capped at 12 GiB prevents huge startup `MEM_64K_PAGES` title heaps from
+/// being pulled into sparse VRAM (which causes multi-minute tile-mapping stalls and multi-GB
+/// sparse pool bloat), while still giving expanded 8/16-window layouts extra coherent windows.
+const MAX_RUNTIME_SPARSE_WINDOWS: usize = 3;
+
+/// Sparse VRAM windows of the 16-window layout with `XCL_SPARSE_WINDOWS=4` (4 × 4 GiB = 16 GiB
+/// VA): one more, taken from the windows it leaves empty (4 sparse + 1 coherent + 6 view windows of
+/// 16), so it costs no address space. A retail title's BVH builder works in a 3.5 GB
+/// `MEM_RESERVE | MEM_64K_PAGES` reservation made once windows 1..2 are taken: with 3 it found no
+/// room and became plain write-watched memory, which shaders read as zeros (every acceleration
+/// structure stayed empty). Upstream makes it the 16-window default; here it is opt-in, as the
+/// layout `XCL_UMA_WINDOWS=16` gives stays as it was (the coherent window at 3, 7 coherent windows
+/// at most, 6 slots for the heaps' own windows).
+#[cfg(test)]
+const SIXTEEN_WINDOW_SPARSE_WINDOWS: usize = 4;
+
+/// The sparse VRAM windows of a runtime layout of `windows` windows: `XCL_SPARSE_WINDOWS=<n>`
+/// (1..=8), else 3.
+fn runtime_sparse_windows(windows: usize) -> usize {
+    sparse_windows_setting(std::env::var("XCL_SPARSE_WINDOWS").ok().as_deref(), windows)
+}
+
+/// `runtime_sparse_windows` for the value `v` of `XCL_SPARSE_WINDOWS` (unset or not a number: the
+/// layout's default, 3 for every layout here; `XCL_SPARSE_WINDOWS=4` with 16 windows is upstream's
+/// 16-window default, `SIXTEEN_WINDOW_SPARSE_WINDOWS`).
+fn sparse_windows_setting(v: Option<&str>, _windows: usize) -> usize {
+    v.and_then(|v| v.trim().parse::<usize>().ok()).map_or(MAX_RUNTIME_SPARSE_WINDOWS, |n| n.clamp(1, 8))
+}
+
+/// `XCL_GRAPHICS_VIEW_WINDOWS=1` (16 windows only; off by default): the slots of the aperture after
+/// the view windows and the heaps' own windows (`XCL_COHERENT_HEAP_WINDOWS`) become write-watched
+/// view windows, and the title's graphics reservations that the sparse and coherent windows have
+/// no room for go there (`Uma::view_reserve_graphics`, `kernelx::reserve_in_view_graphics`), where
+/// the GPU sees them through view tiles. Off, those slots stay reserved and empty and such
+/// reservations are plain write-watched memory, as before. Opt-in: more title memory the GPU maps
+/// is what lost the device with large heap windows.
+pub fn graphics_view_windows_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("XCL_GRAPHICS_VIEW_WINDOWS").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// View windows of the 16-window layout (`WindowKind::View`, 24 GiB): GPU views of the title's
+/// CPU memory go there (`Uma::view_reserve`). A retail title reserves 24 GiB of 64 KiB pages as
+/// a CPU view and the same again as a GPU-only view of it, and gives the GPU only addresses of
+/// the second; outside the windows every shader read of it is 0.
+pub const VIEW_WINDOWS: usize = 6;
+
+/// View windows of a runtime layout of `windows` windows (none below 16: no room for them).
+fn view_windows(windows: usize) -> usize {
+    if windows == MAX_HEAP_WINDOWS { VIEW_WINDOWS } else { 0 }
+}
+
+/// Maximum number of committed coherent windows in an expanded runtime layout.
+/// Always leaves the sparse VRAM windows (`runtime_sparse_windows`) and the view windows:
+/// 1 coherent for 4-window, 5 for 8-window, 7 for 16-window (6 with `XCL_SPARSE_WINDOWS=4`).
+fn max_coherent_windows(windows: usize) -> usize {
+    max_coherent_windows_for(windows, runtime_sparse_windows(windows))
+}
+
+/// `max_coherent_windows` with `sparse` sparse windows.
+fn max_coherent_windows_for(windows: usize, sparse: usize) -> usize {
+    if windows > MAX_WINDOWS {
+        windows.saturating_sub(sparse + view_windows(windows)).max(1)
+    } else {
+        1
+    }
+}
+
+/// Maximum total committed coherent bytes for a runtime layout of `windows` windows.
+fn max_coherent_bytes(windows: usize) -> usize {
+    max_coherent_windows(windows) * MAX_SIZE
+}
+
+/// Split `total_coh` coherent bytes across `1..=max_coherent_windows(windows)` committed windows.
+#[cfg(test)]
+fn coherent_window_sizes(size: usize, coherent: usize, windows: usize) -> Vec<usize> {
+    coherent_window_sizes_for(size, coherent, windows, runtime_sparse_windows(windows))
+}
+
+/// `coherent_window_sizes` with `sparse` sparse windows.
+fn coherent_window_sizes_for(size: usize, coherent: usize, windows: usize, sparse: usize) -> Vec<usize> {
+    let max_coh = max_coherent_windows_for(windows, sparse);
+    let total_coh = size
+        .min(coherent.max(RUNTIME_COMMITTED_CAP))
+        .clamp(GRAIN, max_coh * MAX_SIZE);
+    let coh_wins = total_coh.div_ceil(MAX_SIZE).clamp(1, max_coh);
+    let mut coh_sizes = Vec::with_capacity(coh_wins);
+    let mut rem = total_coh;
+    for _ in 0..coh_wins {
+        let chunk = ((rem.min(MAX_SIZE) + GRAIN - 1) & !(GRAIN - 1)).clamp(GRAIN, MAX_SIZE);
+        coh_sizes.push(chunk);
+        rem = rem.saturating_sub(chunk);
+    }
+    coh_sizes
+}
+
+/// Exclusive upper bound for candidate 4 GiB window slot indices.
+/// Expanded apertures stay below the 40-bit console GPU VA limit (`1 TiB`).
+fn slot_limit(windows: usize) -> usize {
+    if windows > MAX_WINDOWS { 1 << (40 - 32) } else { 512 }
+}
+
+/// Requested runtime UMA window count (`XCL_UMA_WINDOWS=4|8|16`, default 4).
+/// Layouts wider than 4 windows require `XCL_HEAP_WINDOWS=1`.
+pub(crate) fn configured_runtime_windows() -> usize {
+    let Ok(val) = std::env::var("XCL_UMA_WINDOWS") else { return MAX_WINDOWS };
+    let n = val.trim().parse::<usize>().unwrap_or(0);
+    if !matches!(n, MAX_WINDOWS | 8 | MAX_HEAP_WINDOWS) {
+        crate::xlog_warn!("UMA: XCL_UMA_WINDOWS={val:?} must be 4, 8, or 16 – using {MAX_WINDOWS}");
+        return MAX_WINDOWS;
+    }
+    if n > MAX_WINDOWS && !crate::gpu::recomp::pso::heap_windows() {
+        crate::xlog_warn!("UMA: XCL_UMA_WINDOWS={n} requires XCL_HEAP_WINDOWS=1 – using {MAX_WINDOWS}");
+        return MAX_WINDOWS;
+    }
+    n
+}
+
+/// bytes of sparse window 0 only 32-bit descriptor heaps get (`Uma::desc_range`)
+const DESC_HEADROOM: usize = 512 << 20;
+/// cap on the eager committed coherent window in `for_runtime` (per-draw args, readback buffers)
+const RUNTIME_COMMITTED_CAP: usize = 512 << 20;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WindowKind {
+    None,
+    Committed(usize),
+    Sparse,
+    /// GPU views of the title's CPU memory (`view_reserve`): reserved PAGE_NOACCESS, never
+    /// committed nor write-watched – the CPU never touches them. The GPU reaches them through
+    /// the window's tiled buffer (`d3d12x::sparse`), whose tiles get video memory on demand.
+    View,
+}
+
+pub struct Uma {
+    base: usize,
+    kinds: Vec<WindowKind>,
+    /// VirtualAlloc base pointers owned by this Uma (freed on Drop)
+    win_allocs: Vec<usize>,
+    inner: Mutex<Inner>,
+    /// free ranges of the sparse windows (address → length) and the reservations in them
+    sparse_free: Mutex<(BTreeMap<usize, usize>, BTreeMap<usize, usize>)>,
+    /// the same for the view windows (`view_reserve`)
+    views: Mutex<(BTreeMap<usize, usize>, BTreeMap<usize, usize>)>,
+    /// the committed windows are not the GPU's memory: it has copies of them (`set_shadowed`)
+    shadowed: AtomicBool,
+    /// XCL's own pool in window 0 for `Arena` blocks: (start, end, free blocks). The title
+    /// cannot take it – a title that commits all of unified memory at start (Unicorn
+    /// Overlord: 2046 of 2048 MB) left no room for draw arguments, and draws were skipped.
+    pool: Mutex<(usize, usize, Vec<usize>)>,
+    /// windows remade as driver heaps (`hle::d3d12x::uma_driver`), one bit each
+    driver: std::sync::atomic::AtomicU32,
+    /// committed windows of their own for the title's GPU heaps (`XCL_COHERENT_HEAP_WINDOWS`), one
+    /// bit each: only `alloc_own_window` hands out their memory
+    own_windows: u32,
+    /// those of `own_windows` the GPU could not open (`drop_own_window`): no memory is handed out
+    /// there, their pages are decommitted and no write-watch look covers them
+    dropped: std::sync::atomic::AtomicU32,
+}
+
+/// bytes of XCL's arena pool (`Uma::new`)
+pub const POOL: usize = 64 << 20;
+
+#[derive(Default)]
+struct Inner {
+    /// free ranges: offset → length (coalesced)
+    free: BTreeMap<usize, usize>,
+    /// live allocations: offset → length
+    used: BTreeMap<usize, usize>,
+}
+
+/// Carve an `align`-aligned block of `size` bytes from `free` within `[lo_bound, hi_bound)`.
+/// When `single_window` is true and `size <= WINDOW`, the returned block never straddles a
+/// 4 GiB window boundary.
+fn take_sparse_in(
+    g: &mut (BTreeMap<usize, usize>, BTreeMap<usize, usize>),
+    lo_bound: usize,
+    hi_bound: usize,
+    size: usize,
+    align: usize,
+    single_window: bool,
+) -> Option<usize> {
+    if lo_bound >= hi_bound {
+        return None;
+    }
+    let first_fit = |(&o, &l): (&usize, &usize)| {
+        let lo = o.max(lo_bound);
+        let hi = o.saturating_add(l).min(hi_bound);
+        if lo >= hi {
+            return None;
+        }
+        let mut at = (lo.checked_add(align - 1)?) & !(align - 1);
+        while at.checked_add(size).is_some_and(|e| e <= hi) {
+            if !single_window || size > WINDOW || at / WINDOW == (at + size - 1) / WINDOW {
+                return Some((o, l, at));
+            }
+            let next_win = (at / WINDOW + 1).checked_mul(WINDOW)?;
+            at = (next_win.checked_add(align - 1)?) & !(align - 1);
+        }
+        None
+    };
+    let first = g.0.first_key_value()?;
+    let found = first_fit(first).or_else(|| {
+        // Disjoint free ranges mean only the immediate predecessor can cross lo_bound.
+        // Check it first, then search the starts inside the bounds in address order.
+        g.0.range(..lo_bound).next_back().and_then(first_fit)
+            .or_else(|| g.0.range(lo_bound..hi_bound).find_map(first_fit))
+    });
+    let (start, len, at) = found?;
+    g.0.remove(&start);
+    if at > start {
+        g.0.insert(start, at - start);
+    }
+    if at + size < start + len {
+        g.0.insert(at + size, start + len - (at + size));
+    }
+    g.1.insert(at, size);
+    Some(at)
+}
+
+/// The reservation of `take_sparse_in` at `p` goes back to the free ranges (merged with its
+/// neighbours): its bytes.
+fn give_back(g: &mut (BTreeMap<usize, usize>, BTreeMap<usize, usize>), p: usize) -> Option<usize> {
+    let size = g.1.remove(&p)?;
+    let (mut start, mut len) = (p, size);
+    if let Some((&o, &l)) = g.0.range(..p).next_back() {
+        if o + l == p {
+            g.0.remove(&o);
+            start = o;
+            len += l;
+        }
+    }
+    if let Some(l) = g.0.remove(&(p + size)) {
+        len += l;
+    }
+    g.0.insert(start, len);
+    Some(size)
+}
+
+/// The reservation of `take_sparse_in` holding `p`: (start, bytes).
+fn reservation_at(g: &(BTreeMap<usize, usize>, BTreeMap<usize, usize>), p: usize) -> Option<(usize, usize)> {
+    g.1.range(..=p).next_back().map(|(&a, &l)| (a, l)).filter(|&(a, l)| p < a + l)
+}
+
+/// `VirtualAlloc` of `len` bytes exactly at `at` (false: Windows has something there, or put
+/// it elsewhere – then nothing stays reserved).
+fn reserve_exactly(at: usize, len: usize, flags: u32, protect: u32) -> bool {
+    let p = unsafe { VirtualAlloc(at as *const std::ffi::c_void, len, flags, protect) };
+    if p as usize != at {
+        if !p.is_null() {
+            unsafe { VirtualFree(p, 0, MEM_RELEASE) };
+        }
+        return false;
+    }
+    true
+}
+
+impl Uma {
+    /// Commit `size` bytes (split into as few equal windows as fit, at most 4) at the first
+    /// free 16 GiB-aligned address from 16 GiB up, with remaining windows reserved as sparse.
+    pub fn new(size: usize) -> Option<Uma> {
+        let size = ((size + GRAIN - 1) & !(GRAIN - 1)).max(GRAIN);
+        let n = size.div_ceil(MAX_SIZE).clamp(1, MAX_WINDOWS);
+        let mut u = Uma::with_windows(n, (size.div_ceil(n) + GRAIN - 1) & !(GRAIN - 1))?;
+        u.reserve_sparse_windows();
+        u.reserve_pool(POOL);
+        Some(u)
+    }
+
+    /// XCL's arena pool: `bytes` at the end of the first committed window taken now, before
+    /// the title can (a quarter of that window at most); the title's allocations still start
+    /// at the window's start.
+    pub fn reserve_pool(&self, bytes: usize) {
+        let Some(win) = self.kinds.iter().position(|w| matches!(w, WindowKind::Committed(_))) else { return };
+        let win_size = self.window(win).1;
+        let bytes = (bytes.min(win_size / 4) / ARENA_BLOCK) * ARENA_BLOCK;
+        if bytes == 0 {
+            return;
+        }
+        let at = {
+            let mut g = self.inner.lock().unwrap();
+            // the free range of the committed window that reaches furthest, its last `bytes`
+            let Some((start, len)) = g.free.iter().filter(|(&o, &l)| o / WINDOW == win && l >= bytes).max_by_key(|(&o, &l)| o + l).map(|(&o, &l)| (o, l)) else { return };
+            let at = (start + len - bytes) & !(GRAIN - 1);
+            if at < start {
+                return;
+            }
+            g.free.remove(&start);
+            if at > start {
+                g.free.insert(start, at - start);
+            }
+            if at + bytes < start + len {
+                g.free.insert(at + bytes, start + len - at - bytes);
+            }
+            g.used.insert(at, bytes);
+            at
+        };
+        let p = self.base + at;
+        unsafe { std::ptr::write_bytes(p as *mut u8, 0, bytes) };
+        *self.pool.lock().unwrap() = (p, p + bytes, (p..p + bytes).step_by(ARENA_BLOCK).rev().collect());
+    }
+
+    /// Diagnostic: how the committed window stands: free bytes in it in total, the largest free
+    /// run, the bytes in use, and XCL's pool blocks left.
+    pub fn committed_state(&self) -> (usize, usize, usize, usize) {
+        let Some(win) = self.kinds.iter().position(|w| matches!(w, WindowKind::Committed(_))) else { return (0, 0, 0, 0) };
+        let g = self.inner.lock().unwrap();
+        let mine = |o: usize| o / WINDOW == win;
+        let (mut free, mut largest) = (0usize, 0usize);
+        for (_, &l) in g.free.iter().filter(|(&o, _)| mine(o)) {
+            free += l;
+            largest = largest.max(l);
+        }
+        let used = g.used.iter().filter(|(&o, _)| mine(o)).map(|(_, &l)| l).sum();
+        drop(g);
+        (free, largest, used, self.pool.lock().unwrap().2.len())
+    }
+
+    /// A block of `ARENA_BLOCK` bytes from XCL's pool (None: the pool is used up or absent).
+    fn pool_block(&self) -> Option<usize> {
+        self.pool.lock().unwrap().2.pop()
+    }
+
+    /// Runtime layout: windows 0..3 (12 GiB) reserved as write-watched sparse VRAM windows
+    /// (window 0 holds 32-bit-addressed descriptor heaps + buffers + XMem, windows 1..2 hold
+    /// large title reservations and overflow), and window 3 as a smaller committed coherent
+    /// window (`OpenExistingHeapFromAddress`) for per-draw arguments and CPU readback buffers.
+    pub fn for_runtime(size: usize) -> Option<Uma> {
+        Self::for_runtime_with(size, RUNTIME_COMMITTED_CAP)
+    }
+
+    /// `for_runtime` with a coherent window of up to `coherent` bytes (`coherent_hint`).
+    pub fn for_runtime_with(size: usize, coherent: usize) -> Option<Uma> {
+        Self::reserve_runtime(size, coherent, MAX_WINDOWS, &[]).or_else(|| Self::new(size))
+    }
+
+    /// `for_runtime_with` using `windows` total shader-visible windows: up to 3 sparse VRAM
+    /// windows (`XCL_SPARSE_WINDOWS`) followed by `coh_wins` committed coherent windows sized to hold `coherent` bytes
+    /// (up to `max_coherent_windows(windows)`), then, with 16, `VIEW_WINDOWS` view windows.
+    pub fn for_runtime_windows(size: usize, coherent: usize, windows: usize) -> Option<Uma> {
+        Self::for_runtime_windows_with_heaps(size, coherent, windows, &[])
+    }
+
+    /// `for_runtime_windows` with a committed window of its own for each of `heaps` (bytes, in
+    /// order; `XCL_COHERENT_HEAP_WINDOWS`) in the aperture's slots after the view windows, as many
+    /// as there are free slots (`own_window_slots`).
+    pub fn for_runtime_windows_with_heaps(size: usize, coherent: usize, windows: usize, heaps: &[usize]) -> Option<Uma> {
+        let windows = if matches!(windows, MAX_WINDOWS | 8 | MAX_HEAP_WINDOWS) { windows } else { MAX_WINDOWS };
+        Self::reserve_runtime(size, coherent, windows, heaps)
+    }
+
+    /// The layout: sparse windows (at most `runtime_sparse_windows`), then the coherent
+    /// windows, then (16 windows only) `VIEW_WINDOWS` GPU-view windows (`PAGE_NOACCESS`, not
+    /// write-watched). With view windows the whole aperture is reserved – the coherent windows'
+    /// uncommitted tails and the windows after the views too, PAGE_NOACCESS – so Windows never
+    /// places anything at an address shaders read as a window (it read the memory of whatever was
+    /// there, or of window 0).
+    /// The heap windows (`heaps`) take the slots after the view windows: each is committed at its
+    /// size and the rest of its slot is reserved, so the hole it leaves when `uma_driver` remakes
+    /// it is its own size. With `XCL_GRAPHICS_VIEW_WINDOWS=1` the slots after them are
+    /// write-watched view windows for CPU-accessible graphics reservations that overflow the
+    /// sparse and coherent windows (`view_reserve_graphics`).
+    fn reserve_runtime(size: usize, coherent: usize, windows: usize, heaps: &[usize]) -> Option<Uma> {
+        Self::reserve_layout(size, coherent, windows, heaps, runtime_sparse_windows(windows), graphics_view_windows_on())
+    }
+
+    /// `reserve_runtime` with `sparse` sparse windows at most (`runtime_sparse_windows`) and,
+    /// with `graphics_views` (`XCL_GRAPHICS_VIEW_WINDOWS`), the slots after the view windows and
+    /// the heaps' own windows as write-watched view windows for graphics reservations.
+    pub(crate) fn reserve_layout(size: usize, coherent: usize, windows: usize, heaps: &[usize], sparse: usize, graphics_views: bool) -> Option<Uma> {
+        let coh_sizes = coherent_window_sizes_for(size, coherent, windows, sparse);
+        let coh_wins = coh_sizes.len();
+        let sparse_wins = (windows - coh_wins).min(sparse);
+        let sparse_len = sparse_wins * WINDOW;
+        let view_wins = view_windows(windows);
+        let views_at = sparse_wins + coh_wins;
+        let whole = view_wins > 0;
+        if views_at + view_wins > windows {
+            return None;
+        }
+        let heaps_at = views_at + view_wins;
+        let heaps: Vec<usize> = heaps.iter().take(own_window_slots_for(windows, coh_wins, sparse)).map(|&h| round_own_window(h)).collect();
+        let rest_at = heaps_at + heaps.len();
+        // (`XCL_GRAPHICS_VIEW_WINDOWS=1`: the slots after the heaps' own windows are write-watched
+        // view windows for the title's overflow graphics reservations)
+        let graphics_wins = if whole && graphics_views { windows - rest_at } else { 0 };
+        for slot in (windows..slot_limit(windows)).step_by(windows) {
+            let base = slot << 32;
+            if !reserve_exactly(base, sparse_len, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE) {
+                continue;
+            }
+            let mut win_allocs = Vec::with_capacity(4 + 2 * coh_wins);
+            win_allocs.push(base);
+            let mut ok = true;
+            for (c, &c_size) in coh_sizes.iter().enumerate() {
+                let c_base = base + (sparse_wins + c) * WINDOW;
+                if !reserve_exactly(c_base, c_size, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) {
+                    ok = false;
+                    break;
+                }
+                win_allocs.push(c_base);
+                if whole && c_size < WINDOW {
+                    if !reserve_exactly(c_base + c_size, WINDOW - c_size, MEM_RESERVE, PAGE_NOACCESS) {
+                        ok = false;
+                        break;
+                    }
+                    win_allocs.push(c_base + c_size);
+                }
+            }
+            for (h, &h_size) in heaps.iter().enumerate() {
+                if !ok {
+                    break;
+                }
+                let h_base = base + (heaps_at + h) * WINDOW;
+                if !reserve_exactly(h_base, h_size, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) {
+                    ok = false;
+                    break;
+                }
+                win_allocs.push(h_base);
+                if h_size < WINDOW {
+                    if !reserve_exactly(h_base + h_size, WINDOW - h_size, MEM_RESERVE, PAGE_NOACCESS) {
+                        ok = false;
+                        break;
+                    }
+                    win_allocs.push(h_base + h_size);
+                }
+            }
+            if ok && whole {
+                // the primary GPU-view windows (PAGE_NOACCESS), then the rest of the aperture:
+                // one reservation each (with `graphics_views`, write-watched view windows for
+                // overflow graphics reservations)
+                let (rest_flags, rest_prot) = if graphics_wins > 0 { (MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE) } else { (MEM_RESERVE, PAGE_NOACCESS) };
+                for (lo, hi, flags, prot) in [
+                    (views_at, views_at + view_wins, MEM_RESERVE, PAGE_NOACCESS),
+                    (rest_at, windows, rest_flags, rest_prot),
+                ] {
+                    if lo == hi {
+                        continue;
+                    }
+                    if !reserve_exactly(base + lo * WINDOW, (hi - lo) * WINDOW, flags, prot) {
+                        ok = false;
+                        break;
+                    }
+                    win_allocs.push(base + lo * WINDOW);
+                }
+            }
+            if !ok {
+                for p in win_allocs {
+                    unsafe { VirtualFree(p as *mut std::ffi::c_void, 0, MEM_RELEASE) };
+                }
+                continue;
+            }
+            let mut inner = Inner::default();
+            let mut kinds = vec![WindowKind::None; windows];
+            kinds[..sparse_wins].fill(WindowKind::Sparse);
+            for (c, &c_size) in coh_sizes.iter().enumerate() {
+                let k = sparse_wins + c;
+                inner.free.insert(k * WINDOW, c_size);
+                kinds[k] = WindowKind::Committed(c_size);
+            }
+            kinds[views_at..views_at + view_wins].fill(WindowKind::View);
+            let mut own_windows = 0u32;
+            for (h, &h_size) in heaps.iter().enumerate() {
+                let k = heaps_at + h;
+                inner.free.insert(k * WINDOW, h_size);
+                kinds[k] = WindowKind::Committed(h_size);
+                own_windows |= 1 << k;
+            }
+            kinds[rest_at..rest_at + graphics_wins].fill(WindowKind::View);
+            let mut sparse_free: (BTreeMap<usize, usize>, BTreeMap<usize, usize>) = Default::default();
+            sparse_free.0.insert(base, sparse_len);
+            let mut views: (BTreeMap<usize, usize>, BTreeMap<usize, usize>) = Default::default();
+            // (one free range when no heap window lies between the GPU-view and graphics windows)
+            if rest_at == views_at + view_wins && view_wins + graphics_wins > 0 {
+                views.0.insert(base + views_at * WINDOW, (view_wins + graphics_wins) * WINDOW);
+            } else {
+                for (at, n) in [(views_at, view_wins), (rest_at, graphics_wins)] {
+                    if n > 0 {
+                        views.0.insert(base + at * WINDOW, n * WINDOW);
+                    }
+                }
+            }
+            let u = Uma {
+                base,
+                kinds,
+                win_allocs,
+                inner: Mutex::new(inner),
+                sparse_free: Mutex::new(sparse_free),
+                views: Mutex::new(views),
+                shadowed: AtomicBool::new(false),
+                pool: Mutex::new((0, 0, Vec::new())),
+                driver: Default::default(),
+                own_windows,
+                dropped: Default::default(),
+            };
+            u.reserve_pool(POOL);
+            return Some(u);
+        }
+        None
+    }
+
+    /// The windows after the committed ones as one write-watched reservation (sparse windows).
+    fn reserve_sparse_windows(&mut self) {
+        let committed = self.windows();
+        if committed >= self.kinds.len() {
+            return;
+        }
+        let start = self.base + committed * WINDOW;
+        let len = (self.kinds.len() - committed) * WINDOW;
+        let p = unsafe { VirtualAlloc(start as *const std::ffi::c_void, len, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE) };
+        if p as usize == start {
+            self.kinds[committed..].fill(WindowKind::Sparse);
+            self.win_allocs.push(start);
+            self.sparse_free.lock().unwrap().0.insert(start, len);
+        } else if !p.is_null() {
+            unsafe { VirtualFree(p, 0, MEM_RELEASE) };
+        }
+    }
+
+    /// The range of sparse window 0 kept for 32-bit descriptor heaps (`sparse_alloc_in(0)`):
+    /// after the window's first 64 KiB, which stay unused (a console address of 0 reads as
+    /// null). The title's memory never takes it, and it sits at the start of the window so the
+    /// title still gets one contiguous range of 11.5 GiB: XDefiant reserves 8 GiB + 4 MiB first
+    /// thing, more than windows 1..2 hold, and with the range at the top of window 0 that
+    /// reservation took all of it – no descriptor heap could be made, every frame was black.
+    fn desc_range(&self) -> Option<(usize, usize)> {
+        self.is_sparse_window(0).then(|| (self.base + GRAIN, self.base + GRAIN + DESC_HEADROOM))
+    }
+
+    /// The first sparse address the title's memory may use (after `desc_range`).
+    fn title_sparse_start(&self) -> usize {
+        self.desc_range().map_or(self.base, |(_, end)| end)
+    }
+
+    /// The end of the last sparse window: reservations and allocations in the sparse windows
+    /// stay below it, never in the view windows (a CPU view of 24 GiB there would be tiled
+    /// video memory again).
+    fn sparse_end(&self) -> usize {
+        self.base + self.kinds.iter().rposition(|w| matches!(w, WindowKind::Sparse)).map_or(0, |k| k + 1) * WINDOW
+    }
+
+    /// Whether window `k` is a sparse VRAM window.
+    pub fn is_sparse_window(&self, k: usize) -> bool {
+        self.kinds.get(k).is_some_and(|w| matches!(w, WindowKind::Sparse))
+    }
+
+    /// Whether window `k` is a committed coherent window.
+    pub fn is_committed_window(&self, k: usize) -> bool {
+        self.kinds.get(k).is_some_and(|w| matches!(w, WindowKind::Committed(_)))
+    }
+
+    /// Whether window `k` is a view window (GPU views of the title's CPU memory, `view_reserve`).
+    pub fn is_view_window(&self, k: usize) -> bool {
+        self.kinds.get(k).is_some_and(|w| matches!(w, WindowKind::View))
+    }
+
+    /// Whether `p` is in a view window, reserved for a GPU view or not. Not memory the CPU can
+    /// touch: `contains`, `is_sparse` and `is_committed` are false there.
+    pub fn is_view(&self, p: usize) -> bool {
+        self.window_of(p).is_some_and(|k| self.is_view_window(k))
+    }
+
+    /// Address space for a GPU view of `size` bytes in the primary GPU-view windows, starting at a
+    /// window's start (so a view of 24 GiB fits the 6 windows whole without contending with
+    /// graphics-reservation view windows). None: no view windows (layouts below 16 windows), or no
+    /// room left.
+    pub fn view_reserve(&self, size: usize) -> Option<usize> {
+        let lo = self.kinds.iter().position(|w| matches!(w, WindowKind::View))?;
+        let hi = (lo + VIEW_WINDOWS).min(self.kinds.iter().rposition(|w| matches!(w, WindowKind::View))? + 1);
+        let size = size.max(1).checked_next_multiple_of(GRAIN)?;
+        take_sparse_in(&mut self.views.lock().unwrap(), self.base + lo * WINDOW, self.base + hi * WINDOW, size, WINDOW, false)
+    }
+
+    /// Address space for a CPU-accessible graphics reservation of `size` bytes (aligned to `align`)
+    /// in the write-watched trailing view windows (`graphics_view_windows`: past the `VIEW_WINDOWS`
+    /// primary GPU-view windows and the heaps' own windows; none without
+    /// `XCL_GRAPHICS_VIEW_WINDOWS=1`). Prefers single-window placement when `size <= WINDOW`.
+    /// Rejects reservations of at least `VIEW_WINDOWS * WINDOW` (24 GiB) so a title's 24 GiB CPU
+    /// view stays in plain write-watched memory instead of filling all trailing view windows.
+    pub fn view_reserve_graphics(&self, size: usize, align: usize) -> Option<usize> {
+        if size >= VIEW_WINDOWS * WINDOW {
+            return None;
+        }
+        let std::ops::Range { start: lo, end: hi } = self.graphics_view_windows();
+        if lo >= hi {
+            return None;
+        }
+        let size = size.max(1).checked_next_multiple_of(GRAIN)?;
+        if size >= VIEW_WINDOWS * WINDOW {
+            return None;
+        }
+        let align = align.max(GRAIN).checked_next_power_of_two()?;
+        let (lo_addr, hi_addr) = (self.base + lo * WINDOW, self.base + hi * WINDOW);
+        let mut g = self.views.lock().unwrap();
+        let single = if size <= WINDOW { take_sparse_in(&mut g, lo_addr, hi_addr, size, align, true) } else { None };
+        single.or_else(|| take_sparse_in(&mut g, lo_addr, hi_addr, size, align, false))
+    }
+
+    /// Range of window indices reserved as write-watched overflow view windows for graphics
+    /// reservations (empty below 16 windows, without `XCL_GRAPHICS_VIEW_WINDOWS=1`, or when the
+    /// coherent and heaps' own windows leave none): the view windows after the primary GPU-view
+    /// windows and the heaps' own windows between them.
+    pub fn graphics_view_windows(&self) -> std::ops::Range<usize> {
+        let is_view = |w: &WindowKind| matches!(w, WindowKind::View);
+        let Some(first_view) = self.kinds.iter().position(is_view) else {
+            return 0..0;
+        };
+        let hi = self.kinds.iter().rposition(is_view).map_or(0, |k| k + 1);
+        let from = (first_view + VIEW_WINDOWS).min(hi);
+        let lo = self.kinds[from..hi].iter().position(is_view).map_or(hi, |k| from + k);
+        lo..hi
+    }
+
+    /// The bytes of the view reservation starting at `p` (it is gone after this).
+    pub fn view_release(&self, p: usize) -> Option<usize> {
+        give_back(&mut self.views.lock().unwrap(), p)
+    }
+
+    /// The view reservation holding `p`: (start, bytes).
+    pub fn view_reservation(&self, p: usize) -> Option<(usize, usize)> {
+        reservation_at(&self.views.lock().unwrap(), p)
+    }
+
+    /// Whether this Uma has any sparse VRAM windows.
+    pub fn has_sparse(&self) -> bool {
+        self.kinds.iter().any(|w| matches!(w, WindowKind::Sparse))
+    }
+
+    /// Windows translated shaders address (`mem`, `mem1` …): full configured aperture for
+    /// sparse runtime layouts (keeping shader cache keys aligned with `XCL_UMA_WINDOWS=8|16`
+    /// even when trailing slots are unallocated), or highest active window + 1 otherwise.
+    pub fn shader_windows(&self) -> usize {
+        if self.has_sparse() {
+            self.kinds.len()
+        } else {
+            self.kinds.iter().rposition(|w| !matches!(w, WindowKind::None)).map_or(0, |i| i + 1)
+        }
+    }
+
+    /// Whether `p` is in a sparse window.
+    pub fn is_sparse(&self, p: usize) -> bool {
+        self.window_of(p).is_some_and(|k| self.is_sparse_window(k))
+    }
+
+    /// Whether `p` is in a committed window.
+    pub fn is_committed(&self, p: usize) -> bool {
+        self.window_of(p).is_some_and(|k| self.is_committed_window(k))
+    }
+
+    /// Window `k` is a driver heap now (`hle::d3d12x::uma_driver`).
+    pub fn set_driver_window(&self, k: usize) {
+        self.driver.fetch_or(1 << k, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether window `k` is a driver heap (`set_driver_window`).
+    pub fn is_driver_window(&self, k: usize) -> bool {
+        k < 32 && self.driver.load(std::sync::atomic::Ordering::Relaxed) & (1 << k) != 0
+    }
+
+    /// Whether `[p, p + len)` lies in a committed coherent window – memory that is committed and
+    /// read-write as a whole, so it needs no `VirtualQuery` (which walks a region to its end to
+    /// size it: on a 4 GiB window ~40 ms a call, a retail game's DirectStorage requests crawled).
+    pub fn in_committed_window(&self, p: usize, len: usize) -> bool {
+        len > 0 && self.is_committed(p) && p.checked_add(len - 1).is_some_and(|e| self.window_of(e) == self.window_of(p))
+    }
+
+    /// The GPU could not open the committed windows as heaps (`OpenExistingHeapFromAddress`
+    /// not implemented: D3DMetal): each has a buffer in video memory instead, a copy that
+    /// `d3d12x::sparse` keeps in step like a sparse window's tiles.
+    pub fn set_shadowed(&self) {
+        self.shadowed.store(true, Ordering::Release);
+    }
+
+    pub fn shadowed(&self) -> bool {
+        self.shadowed.load(Ordering::Acquire)
+    }
+
+    /// Whether the GPU works on a copy of the memory at `p` (a sparse window, or a committed
+    /// one that is shadowed): what the GPU writes there the CPU sees only after a readback.
+    pub fn is_gpu_copy(&self, p: usize) -> bool {
+        self.is_sparse(p) || (self.shadowed() && self.is_committed(p))
+    }
+
+    /// Address space for a title reservation of `size` bytes in the sparse windows (64 KiB
+    /// aligned, first fit; not committed). Prefers windows 1+ so window 0 stays uncluttered for
+    /// small allocations, keeping reservations of at most one window (`size <= WINDOW`) inside a
+    /// single window when one has room before falling back to cross-window placement or all of the
+    /// title's sparse space (never `desc_range`).
+    pub fn sparse_reserve(&self, size: usize) -> Option<usize> {
+        if !self.has_sparse() {
+            return None;
+        }
+        let size = size.max(1).checked_next_multiple_of(GRAIN)?;
+        let mut g = self.sparse_free.lock().unwrap();
+        let end = self.sparse_end();
+        let lo = self.title_sparse_start();
+        let above_0 = (self.base + WINDOW).max(lo);
+        let single = if size <= WINDOW { take_sparse_in(&mut g, above_0, end, size, GRAIN, true) } else { None };
+        single
+            .or_else(|| take_sparse_in(&mut g, above_0, end, size, GRAIN, false))
+            .or_else(|| take_sparse_in(&mut g, lo, end, size, GRAIN, false))
+    }
+
+    /// Reserve an aligned range strictly inside sparse window `k` (window 0: 32-bit descriptor
+    /// heaps, from `desc_range` first, then whatever of the window is free). Returns
+    /// `(address, rounded_size)`.
+    pub fn sparse_alloc_in(&self, k: usize, size: usize, align: usize) -> Option<(usize, usize)> {
+        if !self.is_sparse_window(k) {
+            return None;
+        }
+        let size = (size.max(1) + GRAIN - 1) & !(GRAIN - 1);
+        let align = align.max(GRAIN).next_power_of_two();
+        let (w_start, w_len) = self.window(k);
+        let mut g = self.sparse_free.lock().unwrap();
+        let desc = if k == 0 { self.desc_range() } else { None };
+        if let Some((lo, hi)) = desc {
+            if let Some(at) = take_sparse_in(&mut g, lo, hi, size, align, true) {
+                return Some((at, size));
+            }
+        }
+        let lo = desc.map_or(w_start, |(lo, _)| lo);
+        take_sparse_in(&mut g, lo, w_start + w_len, size, align, true).map(|at| (at, size))
+    }
+
+    /// Reserve an aligned range in the sparse windows that never straddles a 4 GiB window
+    /// boundary (when `size <= WINDOW`): window 0 first, then windows 1+, never `desc_range`.
+    /// Returns `(address, rounded_size)`.
+    pub fn sparse_alloc(&self, size: usize, align: usize) -> Option<(usize, usize)> {
+        if !self.has_sparse() {
+            return None;
+        }
+        let size = size.max(1).checked_next_multiple_of(GRAIN)?;
+        let align = align.max(GRAIN).checked_next_power_of_two()?;
+        let mut g = self.sparse_free.lock().unwrap();
+        let end = self.sparse_end();
+        let lo = self.title_sparse_start();
+        let above_0 = (self.base + WINDOW).max(lo);
+        if size <= WINDOW {
+            if self.is_sparse_window(0) {
+                if let Some(at) = take_sparse_in(&mut g, lo, self.base + WINDOW, size, align, true) {
+                    return Some((at, size));
+                }
+            }
+            take_sparse_in(&mut g, above_0, end, size, align, true).map(|at| (at, size))
+        } else {
+            take_sparse_in(&mut g, above_0, end, size, align, false)
+                .or_else(|| take_sparse_in(&mut g, lo, end, size, align, false))
+                .map(|at| (at, size))
+        }
+    }
+
+    /// `sparse_alloc` for memory shaders never address with 32 bits: windows 1+ first (as
+    /// `sparse_reserve`), window 0 only when they have no room – it stands for the console's low
+    /// 4 GiB, where a title's own descriptor heaps must lie (`console_heap::title_memory`).
+    /// Above a window the same as `sparse_alloc`.
+    pub fn sparse_alloc_above(&self, size: usize, align: usize) -> Option<(usize, usize)> {
+        if size <= WINDOW && self.has_sparse() {
+            let size = size.max(1).checked_next_multiple_of(GRAIN)?;
+            let align = align.max(GRAIN).checked_next_power_of_two()?;
+            let above_0 = (self.base + WINDOW).max(self.title_sparse_start());
+            if let Some(at) = take_sparse_in(&mut self.sparse_free.lock().unwrap(), above_0, self.sparse_end(), size, align, true) {
+                return Some((at, size));
+            }
+        }
+        self.sparse_alloc(size, align)
+    }
+
+    /// Diagnostic: the free bytes of sparse window `k` the title may take (not `desc_range`), in
+    /// all and the largest run.
+    pub fn sparse_free_in(&self, k: usize) -> (usize, usize) {
+        let (lo, hi) = (self.base + k * WINDOW, self.base + (k + 1) * WINDOW);
+        let lo = if k == 0 { lo.max(self.title_sparse_start()) } else { lo };
+        let g = self.sparse_free.lock().unwrap();
+        let runs = g.0.iter().map(|(&o, &l)| (o.max(lo), (o + l).min(hi))).filter(|&(a, e)| a < e).map(|(a, e)| e - a);
+        runs.fold((0, 0), |(all, big), n| (all + n, big.max(n)))
+    }
+
+    /// The bytes of the sparse reservation starting at `p` (it is gone after this).
+    pub fn sparse_release(&self, p: usize) -> Option<usize> {
+        give_back(&mut self.sparse_free.lock().unwrap(), p)
+    }
+
+    /// The sparse reservation holding `p`: (start, bytes).
+    pub fn sparse_reservation(&self, p: usize) -> Option<(usize, usize)> {
+        reservation_at(&self.sparse_free.lock().unwrap(), p)
+    }
+
+    /// Bytes currently reserved/allocated in sparse windows.
+    pub fn sparse_used(&self) -> usize {
+        self.sparse_free.lock().unwrap().1.values().sum()
+    }
+
+    /// `windows` committed windows of `size` bytes each.
+    pub fn with_windows(windows: usize, size: usize) -> Option<Uma> {
+        let size = ((size + GRAIN - 1) & !(GRAIN - 1)).clamp(GRAIN, MAX_SIZE);
+        let windows = windows.clamp(1, MAX_HEAP_WINDOWS);
+        let aperture = windows.next_power_of_two().max(MAX_WINDOWS);
+        for slot in (aperture..slot_limit(aperture)).step_by(aperture) {
+            let base = slot << 32;
+            let mut got = Vec::new();
+            for k in 0..windows {
+                let want = base + k * WINDOW;
+                // write-watched: textures the title keeps here are uploaded again after CPU writes
+                let p = unsafe { VirtualAlloc(want as *const std::ffi::c_void, size, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) };
+                if p.is_null() {
+                    break;
+                }
+                got.push(p);
+            }
+            if got.len() == windows {
+                let mut inner = Inner::default();
+                let mut kinds = vec![WindowKind::None; aperture];
+                let mut win_allocs = Vec::with_capacity(windows + 1);
+                for k in 0..windows {
+                    inner.free.insert(k * WINDOW, size);
+                    kinds[k] = WindowKind::Committed(size);
+                    win_allocs.push(got[k] as usize);
+                }
+                return Some(Uma {
+                    base,
+                    kinds,
+                    win_allocs,
+                    inner: Mutex::new(inner),
+                    sparse_free: Mutex::new(Default::default()),
+                    views: Mutex::new(Default::default()),
+                    shadowed: AtomicBool::new(false),
+                    pool: Mutex::new((0, 0, Vec::new())),
+                    driver: Default::default(),
+                    own_windows: 0,
+                    dropped: Default::default(),
+                });
+            }
+            for p in got {
+                unsafe { VirtualFree(p, 0, MEM_RELEASE) };
+            }
+        }
+        None
+    }
+
+    pub fn base(&self) -> usize {
+        self.base
+    }
+
+    /// usable bytes across all committed windows (a heap's own window the GPU could not open,
+    /// `drop_own_window`, left out)
+    pub fn size(&self) -> usize {
+        self.kinds
+            .iter()
+            .enumerate()
+            .filter(|&(k, _)| !self.is_dropped_window(k))
+            .map(|(_, w)| match *w {
+                WindowKind::Committed(s) => s,
+                _ => 0,
+            })
+            .sum()
+    }
+
+    /// bytes of the committed windows other than the heaps' own (`XCL_COHERENT_HEAP_WINDOWS`):
+    /// the coherent window(s) XCL and the title's heaps that fit share, as `size()` was before
+    /// there were any
+    pub fn coherent_size(&self) -> usize {
+        self.kinds
+            .iter()
+            .enumerate()
+            .filter(|&(k, _)| !self.is_own_window(k))
+            .map(|(_, w)| match *w {
+                WindowKind::Committed(s) => s,
+                _ => 0,
+            })
+            .sum()
+    }
+
+    /// number of committed windows
+    pub fn windows(&self) -> usize {
+        self.kinds.iter().filter(|w| matches!(w, WindowKind::Committed(_))).count()
+    }
+
+    /// (address, bytes) of window `k` (a sparse or view window: all 4 GiB)
+    pub fn window(&self, k: usize) -> (usize, usize) {
+        let len = match self.kinds.get(k).copied().unwrap_or(WindowKind::None) {
+            WindowKind::Committed(s) => s,
+            WindowKind::Sparse | WindowKind::View => WINDOW,
+            WindowKind::None => 0,
+        };
+        (self.base + k * WINDOW, len)
+    }
+
+    /// Underlying write-watched `VirtualAlloc` regions `(base, size)` for `GetWriteWatch`:
+    /// contiguous sparse windows belong to a single reservation, while each committed window
+    /// is its own allocation (view windows are not write-watched: the CPU never writes there).
+    pub fn watch_regions(&self) -> Vec<(usize, usize)> {
+        let mut out: Vec<(usize, usize)> = Vec::with_capacity(self.kinds.len());
+        let mut k = 0;
+        while k < self.kinds.len() {
+            match self.kinds[k] {
+                WindowKind::None | WindowKind::View => k += 1,
+                WindowKind::Committed(_) if self.is_dropped_window(k) => k += 1,
+                WindowKind::Committed(s) => {
+                    if let Some(segs) = driver_watch_segments(k) {
+                        out.extend(segs);
+                    } else {
+                        out.push((self.base + k * WINDOW, s));
+                    }
+                    k += 1;
+                }
+                WindowKind::Sparse => {
+                    let start = self.base + k * WINDOW;
+                    let mut len = 0usize;
+                    while k < self.kinds.len() && matches!(self.kinds[k], WindowKind::Sparse) {
+                        len += WINDOW;
+                        k += 1;
+                    }
+                    out.push((start, len));
+                }
+            }
+        }
+        out
+    }
+
+    pub fn window_of(&self, p: usize) -> Option<usize> {
+        let k = p.checked_sub(self.base)? / WINDOW;
+        let (start, len) = self.window(k);
+        (k < self.kinds.len() && len > 0 && p - start < len).then_some(k)
+    }
+
+    /// Whether `p` is unified memory the CPU can address (a committed or sparse window; never
+    /// a view window, which only the GPU reaches).
+    pub fn contains(&self, p: usize) -> bool {
+        self.window_of(p).is_some_and(|k| !self.is_view_window(k))
+    }
+
+    /// Whether `p` is memory the title has here: a block handed out in a committed window, or
+    /// one of its reservations in a sparse or view window. The windows' ranges are wide (4 GiB
+    /// each) and a PC resource's GPU address can fall in one by number – that address is not
+    /// the window's memory (a title's dynamic vertex buffer, a PC upload buffer, was read from
+    /// an empty sparse window: nothing drew).
+    pub fn is_title_address(&self, p: usize) -> bool {
+        if self.is_sparse(p) {
+            return self.sparse_reservation(p).is_some();
+        }
+        if self.is_view(p) {
+            return self.view_reservation(p).is_some();
+        }
+        if !self.is_committed(p) {
+            return false;
+        }
+        let off = p - self.base;
+        let g = self.inner.lock().unwrap();
+        g.used.range(..=off).next_back().is_some_and(|(&o, &l)| off < o + l)
+    }
+
+    /// Zeroed block of `size` bytes aligned to `align` (at least 64 KiB), first fit (window 0
+    /// first).
+    #[track_caller]
+    pub fn alloc(&self, size: usize, align: usize) -> Option<*mut u8> {
+        self.alloc_where(size, align, None, true, 0)
+    }
+
+    /// Zeroed block leaving `keep` free in the ordinary coherent windows. Check the rounded
+    /// allocation and reserve it under the same lock.
+    #[track_caller]
+    pub(crate) fn alloc_leaving_coherent_room(&self, size: usize, align: usize, keep: usize) -> Option<*mut u8> {
+        self.alloc_where(size, align, None, true, keep)
+    }
+
+    /// `alloc` for reserved address space: not zeroed (a large reservation is not touched –
+    /// what the title commits or maps there it writes; never-used memory is zero anyway).
+    #[track_caller]
+    pub fn reserve(&self, size: usize, align: usize) -> Option<*mut u8> {
+        self.alloc_where(size, align, None, false, 0)
+    }
+
+    /// `alloc` inside window `k` (memory the console addresses with 32 bits, e.g. descriptor
+    /// heaps: window 0).
+    #[track_caller]
+    pub fn alloc_in(&self, k: usize, size: usize, align: usize) -> Option<*mut u8> {
+        self.alloc_where(size, align, Some(k), true, 0)
+    }
+
+    /// `XCL_TRACE_MEM`: each committed-window allocation of 1 MB or more and each one that
+    /// fails, with the XCL code that asked for it (what fills the window).
+    #[track_caller]
+    fn trace(&self, size: usize, got: Option<usize>, used: usize) {
+        let at = std::panic::Location::caller();
+        match got {
+            Some(p) => crate::xlog_info!("UMA: {} KB at {p:#x} for {}:{} ({} MB used)", size >> 10, at.file(), at.line(), used >> 20),
+            None => crate::xlog_info!("UMA: {} KB for {}:{} – no room ({} MB used)", size >> 10, at.file(), at.line(), used >> 20),
+        }
+    }
+
+    fn tracing() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("XCL_TRACE_MEM").is_some())
+    }
+
+    #[track_caller]
+    fn alloc_where(&self, size: usize, align: usize, window: Option<usize>, zero: bool, keep: usize) -> Option<*mut u8> {
+        let size = size.max(1).checked_next_multiple_of(GRAIN)?;
+        let align = align.max(GRAIN).checked_next_power_of_two()?;
+        let mut g = self.inner.lock().unwrap();
+        if keep != 0 && self.coherent_room_locked(&g) < size.checked_add(keep)? {
+            return None;
+        }
+        // (with no window named, never a heap's own window: `alloc_own_window` hands those out)
+        let found = g.free.iter().filter(|(&o, _)| window.map_or(!self.is_own_window(o / WINDOW), |k| o / WINDOW == k)).find_map(|(&o, &l)| {
+            let at = self.base.checked_add(o)?.checked_next_multiple_of(align)? - self.base;
+            (at.checked_add(size).is_some_and(|end| end <= o + l)).then_some((o, l, at))
+        });
+        let Some((start, len, at)) = found else {
+            if Self::tracing() {
+                let used = g.used.values().sum();
+                drop(g);
+                self.trace(size, None, used);
+            }
+            return None;
+        };
+        g.free.remove(&start);
+        if at > start {
+            g.free.insert(start, at - start);
+        }
+        if at + size < start + len {
+            g.free.insert(at + size, start + len - at - size);
+        }
+        g.used.insert(at, size);
+        let used = if Self::tracing() && size >= 1 << 20 { Some(g.used.values().sum()) } else { None };
+        drop(g);
+        let p = (self.base + at) as *mut u8;
+        if let Some(used) = used {
+            self.trace(size, Some(p as usize), used);
+        }
+        if zero {
+            unsafe { std::ptr::write_bytes(p, 0, size) };
+        }
+        Some(p)
+    }
+
+    /// The bytes of the block from `alloc` at `p` (None: not one of ours).
+    pub fn block_len(&self, p: usize) -> Option<usize> {
+        if !self.is_committed(p) {
+            return None;
+        }
+        {
+            let g = self.pool.lock().unwrap();
+            if p >= g.0 && p < g.1 {
+                return Some(ARENA_BLOCK);
+            }
+        }
+        self.inner.lock().unwrap().used.get(&(p - self.base)).copied()
+    }
+
+    /// Release a block from `alloc` (false: not one of ours).
+    pub fn free(&self, p: usize) -> bool {
+        if !self.is_committed(p) {
+            return false;
+        }
+        {
+            // a block of XCL's pool goes back to the pool
+            let mut g = self.pool.lock().unwrap();
+            if p >= g.0 && p < g.1 {
+                g.2.push(p);
+                return true;
+            }
+        }
+        let mut g = self.inner.lock().unwrap();
+        let off = p - self.base;
+        let Some(orig) = g.used.remove(&off) else { return false };
+        let (mut start, mut len) = (off, orig);
+        // merge with the free neighbours
+        if let Some((&o, &l)) = g.free.range(..off).next_back() {
+            if o + l == off {
+                g.free.remove(&o);
+                start = o;
+                len += l;
+            }
+        }
+        if let Some(l) = g.free.remove(&(off + orig)) {
+            len += l;
+        }
+        g.free.insert(start, len);
+        true
+    }
+
+    /// Bytes handed out.
+    pub fn used(&self) -> usize {
+        self.inner.lock().unwrap().used.values().sum()
+    }
+
+    /// Free bytes of the committed windows below the highest block handed out in each (`holes`),
+    /// a heap's own windows (`XCL_COHERENT_HEAP_WINDOWS`) left out.
+    pub fn holes(&self) -> usize {
+        let g = self.inner.lock().unwrap();
+        holes_outside(&g.used, &g.free, self.own_windows)
+    }
+
+    /// Whether window `k` is a committed window of its own for one of the title's GPU heaps
+    /// (`XCL_COHERENT_HEAP_WINDOWS`).
+    pub fn is_own_window(&self, k: usize) -> bool {
+        k < 32 && self.own_windows & (1 << k) != 0
+    }
+
+    /// The heaps' own windows `(k, address, bytes)` (`XCL_COHERENT_HEAP_WINDOWS`), those dropped
+    /// (`drop_own_window`) left out.
+    pub fn own_windows(&self) -> Vec<(usize, usize, usize)> {
+        (0..self.kinds.len()).filter(|&k| self.is_own_window(k) && !self.is_dropped_window(k)).map(|k| (k, self.window(k).0, self.window(k).1)).collect()
+    }
+
+    /// Whether window `k` is a heap's own window the GPU could not open (`drop_own_window`).
+    pub fn is_dropped_window(&self, k: usize) -> bool {
+        k < 32 && self.dropped.load(Ordering::Relaxed) & (1 << k) != 0
+    }
+
+    /// A heap's own window `k` the GPU could open neither as a driver heap nor by import: no memory
+    /// of it is handed out from now on (its free runs go, and as one of the own windows `alloc`
+    /// never takes it), its pages are decommitted (the slot stays reserved, so Windows places
+    /// nothing there) and the write-watch looks leave it out. The coherent and the other windows
+    /// are not touched. False: not an own window, dropped already, or a block is held there.
+    pub fn drop_own_window(&self, k: usize) -> bool {
+        if !self.is_own_window(k) || self.is_dropped_window(k) {
+            return false;
+        }
+        let (base, len) = self.window(k);
+        {
+            let mut g = self.inner.lock().unwrap();
+            if g.used.keys().any(|&o| o / WINDOW == k) {
+                return false;
+            }
+            let runs: Vec<usize> = g.free.keys().copied().filter(|&o| o / WINDOW == k).collect();
+            for o in runs {
+                g.free.remove(&o);
+            }
+            self.dropped.fetch_or(1 << k, Ordering::Relaxed);
+        }
+        // SAFETY: the window's committed part is this Uma's own allocation, and no block of it is
+        // handed out (checked under the lock; none can be after its free runs went)
+        unsafe {
+            VirtualFree(base as *mut std::ffi::c_void, len, MEM_DECOMMIT);
+        }
+        true
+    }
+
+    /// Free bytes of the committed windows other than the heaps' own: as `size() - used()` was
+    /// before there were any.
+    pub fn coherent_room(&self) -> usize {
+        self.coherent_room_locked(&self.inner.lock().unwrap())
+    }
+
+    fn coherent_room_locked(&self, g: &Inner) -> usize {
+        g.free.iter().filter(|(&o, _)| !self.is_own_window(o / WINDOW)).map(|(_, &l)| l).sum()
+    }
+
+    /// A zeroed block of `size` bytes for one of the title's GPU heaps in a window of its own
+    /// (`XCL_COHERENT_HEAP_WINDOWS`): in the one whose largest free run is the smallest that
+    /// holds it, so a small heap made first does not take the window a large one needs. With
+    /// `made_for`, only in a window made for a heap of its size (`made_for_heap`).
+    #[track_caller]
+    pub fn alloc_own_window(&self, size: usize, align: usize, made_for: bool) -> Option<*mut u8> {
+        if self.own_windows == 0 {
+            return None;
+        }
+        let want = size.max(1).checked_next_multiple_of(GRAIN)?;
+        let mut runs: Vec<(usize, usize)> = {
+            let g = self.inner.lock().unwrap();
+            let mut largest: BTreeMap<usize, usize> = BTreeMap::new();
+            for (&o, &l) in g.free.iter().filter(|(&o, _)| self.is_own_window(o / WINDOW)) {
+                let e = largest.entry(o / WINDOW).or_insert(0);
+                *e = (*e).max(l);
+            }
+            largest.into_iter().filter(|&(k, l)| l >= want && (!made_for || made_for_heap(self.window(k).1, want))).collect()
+        };
+        runs.sort_by_key(|&(k, l)| (l, k));
+        runs.into_iter().find_map(|(k, _)| self.alloc_where(size, align, Some(k), true, 0))
+    }
+}
+
+/// Slots of a runtime layout of `windows` windows with `coherent` coherent windows that no
+/// window takes: after the sparse, coherent and view windows (none with 4 windows; 6 with 16
+/// and one coherent window). A heap's own window goes there (`XCL_COHERENT_HEAP_WINDOWS`).
+#[cfg(test)]
+fn own_window_slots(windows: usize, coherent: usize) -> usize {
+    own_window_slots_for(windows, coherent, runtime_sparse_windows(windows))
+}
+
+/// `own_window_slots` with at most `sparse` sparse windows (`XCL_SPARSE_WINDOWS`).
+fn own_window_slots_for(windows: usize, coherent: usize, sparse: usize) -> usize {
+    let sparse = windows.saturating_sub(coherent).min(sparse);
+    windows.saturating_sub(sparse + coherent + view_windows(windows))
+}
+
+/// What a heap's own window is rounded up to (`round_own_window`).
+const OWN_WINDOW_ROUND: usize = 16 << 20;
+
+/// The size of a heap's own window for a heap of `bytes`: up to the next 16 MiB (a heap a little
+/// larger in the next run still fits), at most a window.
+fn round_own_window(bytes: usize) -> usize {
+    bytes.max(1).div_ceil(OWN_WINDOW_ROUND).saturating_mul(OWN_WINDOW_ROUND).min(MAX_SIZE)
+}
+
+/// Whether a heap's own window of `window` bytes was made for a heap of `heap` bytes: the heap is
+/// that size within the window's 16 MiB rounding (and at least half of it, for the small ones).
+/// Another heap takes it only when the coherent window has no room for that one
+/// (`kernelx::VirtualAlloc`), so which heap gets which window does not hang on the order the title
+/// makes them in: with a window for a 258 MB heap, a 150 MB one made first does not take it.
+fn made_for_heap(window: usize, heap: usize) -> bool {
+    heap <= window && window - heap < OWN_WINDOW_ROUND && heap.saturating_mul(2) >= window
+}
+
+/// The free bytes of `free` that lie below the highest end of `used` in their window (offsets, a
+/// `WINDOW` apart): what first-fit placement left between blocks, which a block larger than each
+/// such hole cannot use. Blocks handed out, these and what a heap that did not fit needs are the
+/// size a window must have for the same placement again (`note_coherent_need`).
+#[cfg(test)]
+fn holes(used: &BTreeMap<usize, usize>, free: &BTreeMap<usize, usize>) -> usize {
+    holes_outside(used, free, 0)
+}
+
+/// `holes` of the windows not in `skip` (one bit per window).
+fn holes_outside(used: &BTreeMap<usize, usize>, free: &BTreeMap<usize, usize>, skip: u32) -> usize {
+    let skipped = |o: usize| o / WINDOW < 32 && skip & (1 << (o / WINDOW)) != 0;
+    let mut top: BTreeMap<usize, usize> = BTreeMap::new();
+    for (&o, &l) in used.iter().filter(|(&o, _)| !skipped(o)) {
+        let t = top.entry(o / WINDOW).or_insert(0);
+        *t = (*t).max(o.saturating_add(l));
+    }
+    free.iter().filter(|&(&o, &l)| top.get(&(o / WINDOW)).is_some_and(|&t| o.saturating_add(l) <= t)).map(|(_, &l)| l).sum()
+}
+
+impl Drop for Uma {
+    fn drop(&mut self) {
+        for &p in &self.win_allocs {
+            unsafe {
+                VirtualFree(p as *mut std::ffi::c_void, 0, MEM_RELEASE);
+            }
+        }
+    }
+}
+
+/// Small pieces of committed unified memory for XCL's own per-draw data (argument tables,
+/// user SGPRs): a block of `ARENA_BLOCK` bytes cut into aligned pieces, a new block when one
+/// is used up. `Uma::alloc` hands out whole 64 KiB grains – three of those per draw filled
+/// 2 GB within seconds in a scene of thousands of draws (Minecraft's world), and the draws
+/// that found no room were skipped (the world flickered). The blocks go to `blocks`; their
+/// owner frees them when the GPU is done (a command allocator's reset) and starts a fresh
+/// arena.
+#[derive(Default)]
+pub struct Arena {
+    at: usize,
+    end: usize,
+}
+
+/// block size of an `Arena`
+pub const ARENA_BLOCK: usize = 4 * GRAIN;
+
+impl Arena {
+    /// `n` bytes at an `align`-aligned address in committed unified memory (not zeroed), or
+    /// None when committed unified memory is full.
+    pub fn take(&mut self, u: &Uma, n: usize, align: usize, blocks: &mut Vec<usize>) -> Option<*mut u8> {
+        let align = align.max(16).next_power_of_two();
+        let n = n.max(1);
+        let at = (self.at + align - 1) & !(align - 1);
+        if self.at != 0 && at + n <= self.end {
+            self.at = at + n;
+            return Some(at as *mut u8);
+        }
+        if n > ARENA_BLOCK / 2 {
+            // a large piece: a block of its own (the current one stays in use)
+            let p = u.alloc(n, align)?;
+            blocks.push(p as usize);
+            return Some(p);
+        }
+        // XCL's pool first, then any free part of committed unified memory
+        let p = match u.pool_block() {
+            Some(p) => p,
+            None => u.alloc(ARENA_BLOCK, GRAIN)? as usize,
+        };
+        blocks.push(p);
+        self.at = p + n;
+        self.end = p + ARENA_BLOCK;
+        Some(p as *mut u8)
+    }
+}
+
+static GLOBAL: OnceLock<Option<Uma>> = OnceLock::new();
+
+/// The region, if a caller has already initialized it. Observability must not allocate it.
+pub fn existing() -> Option<&'static Uma> {
+    GLOBAL.get().and_then(Option::as_ref)
+}
+
+/// A process that holds no title memory (a shader preparation worker): `get` is None from here
+/// on, and nothing is reserved or committed for it (a run's region commits its coherent window).
+/// Before any `get`.
+pub fn leave_out() {
+    let _ = GLOBAL.set(None);
+}
+
+/// The title's graphics memory XCL places in the coherent window (`note_coherent_need`) is
+/// known only once it asks for it, and the window is committed when it is made: its size is
+/// what the title put in it in its last run (`<data>/cache/uma_coherent*.txt`) and XCL's own
+/// 512 MB, at most a window. `XCL_COHERENT_MB` chooses it.
+///
+/// Which of the title's GPU heaps go there is `XCL_COHERENT_HEAPS`'s
+/// (`kernelx::coherent_heaps_route`), so a size is kept for each setting, in a file of its own
+/// (`coherent_file_name`, and per console): a size measured with every heap in the window does not apply to a
+/// run that sends them to the sparse windows. A retail title's 4582 MB of heaps, stored once,
+/// made windows of 4095 + 998 MB in runs that put at most 105 MB in them, each shadowed by as
+/// much video memory with `XCL_UMA_SHADOW=1`.
+fn coherent_file(route: &str) -> std::path::PathBuf {
+    crate::state::data_dir().join("cache").join(coherent_file_name(route, crate::state::config().is_series_s()))
+}
+
+/// The file in `<data>/cache` that keeps the coherent window's size for `route`, one number:
+/// `uma_coherent.txt` for every heap in the window, the file and format builds before the
+/// per-setting sizes read and write in the same data folder (a text they cannot parse gave them
+/// a 512 MB window, too small for a retail title's heaps), and `uma_coherent_<setting>.txt`
+/// (`:` as `_`) for the other settings, which those builds never read.
+/// The Series S profile has files of its own (`_lockhart` before `.txt`, as xcl-dev/xcl#1110):
+/// a title makes smaller heaps there (a retail game 2.9 GB for 4.5), and the Series X size kept
+/// in the same data folder committed a window it never filled.
+fn coherent_file_name(route: &str, series_s: bool) -> String {
+    let device = if series_s { "_lockhart" } else { "" };
+    if route == ALL_HEAPS {
+        return format!("uma_coherent{device}.txt");
+    }
+    format!("uma_coherent_{}{device}.txt", route.replace(':', "_"))
+}
+
+/// The setting of `XCL_COHERENT_HEAPS` that puts every GPU heap in the coherent window (none),
+/// as `kernelx::coherent_heaps_route` names it.
+pub const ALL_HEAPS: &str = "all";
+
+/// The bytes a `coherent_file` keeps (0: none), read as builds before read `uma_coherent.txt`.
+fn stored_need(text: &str) -> usize {
+    text.trim().parse::<usize>().unwrap_or(0)
+}
+
+/// Machines with less RAM than this get an automatic coherent-window cap.
+const AUTO_CAP_BELOW_RAM: u64 = 24 << 30;
+
+/// The coherent window is GPU-visible system memory: Windows keeps all of it resident as
+/// non-local video memory, outside the paging file. On a 16 GB machine running a retail title,
+/// the 4 GB window was most of the 4.8-5.3 GB of shared GPU memory, and available RAM fell to
+/// 0.02-0.16 GB. With the window at 2 GB, shared memory averaged 2.5-3.2 GB and average
+/// available RAM went from ~1.6 to 2.6-3.2 GB, with the runs no shorter. Below
+/// `AUTO_CAP_BELOW_RAM`, the window is at most an eighth of the RAM, at least 1 GiB.
+/// `XCL_COHERENT_MB` still sets the size; `XCL_COHERENT_AUTO_CAP=0` turns the cap off.
+fn auto_coherent_cap(total_ram: Option<u64>) -> Option<usize> {
+    if std::env::var("XCL_COHERENT_AUTO_CAP").is_ok_and(|v| v.trim() == "0") {
+        return None;
+    }
+    let ram = total_ram?;
+    (ram < AUTO_CAP_BELOW_RAM).then(|| ((ram / 8).max(1 << 30)) as usize)
+}
+
+fn total_physical() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(m.ullTotalPhys)
+}
+
+/// Bytes the coherent window(s) are made with for a runtime layout of `windows` windows.
+pub fn coherent_hint_for(windows: usize) -> usize {
+    let cap = max_coherent_bytes(windows);
+    if let Some(mb) = std::env::var("XCL_COHERENT_MB").ok().and_then(|v| v.parse::<usize>().ok()) {
+        return (mb << 20).clamp(GRAIN, cap);
+    }
+    let cap = auto_coherent_cap(total_physical()).map_or(cap, |c| c.clamp(GRAIN, cap));
+    let route = crate::hle::kernelx::coherent_heaps_route();
+    let title = std::fs::read_to_string(coherent_file(&route)).map_or(0, |s| stored_need(&s));
+    // only with the commit for all of it: the title's ~13 GB, video memory for its render targets
+    // and textures (WDDM charges commit for each video-memory allocation too) and the window
+    // itself – a retail game took ~18 GB; with less free it runs without (its GPU heaps outside
+    // unified memory: no image) rather than taking the system's commit
+    if title > 0 && free_commit() < NEEDS_FOR_COHERENT_HEAPS {
+        crate::xlog_warn!(
+            "UMA: {} MB of commit free, under {} MB: the title's GPU heaps stay outside unified memory (a larger page file gives them the coherent window)",
+            free_commit() >> 20,
+            NEEDS_FOR_COHERENT_HEAPS >> 20
+        );
+        return RUNTIME_COMMITTED_CAP.min(cap);
+    }
+    (title + RUNTIME_COMMITTED_CAP).min(cap)
+}
+
+/// Bytes the coherent window is made with (legacy 4-window cap).
+pub fn coherent_hint() -> usize {
+    coherent_hint_for(MAX_WINDOWS)
+}
+
+/// `XCL_COHERENT_HEAP_WINDOWS`: the title's GPU heaps the coherent window has no room for get a
+/// committed window each, in the slots of the 16-window aperture no other window takes (6 with one
+/// coherent window), made with the layout and sized to the heap (`round_own_window`). Like the
+/// coherent window they are GPU-visible where the title has them: `uma_driver` remakes each as a
+/// driver CUSTOM write-back L0 heap at its address before the title runs (system memory, no video
+/// memory budget), else it is imported as the coherent window was. A buffer the title places
+/// there is that memory, and a shader's read of an address in it reads the title's bytes.
+///
+/// Without them such a heap is plain write-watched memory (`kernelx::coherent_fallback`): the GPU
+/// never reads it, a buffer placed there is a resource of its own, a buffer bound by address is
+/// mirrored and copied at each draw (`list_x::mirror_of`, 2 GiB of mirrors at most), and a shader's
+/// read of it reads zeros. A retail title's world made heaps of 1162, 1277 and 258 MB that the
+/// 512 MB window (`XCL_COHERENT_MB=512`) had no room for: 2.7 GB the GPU did not see. One window
+/// for all of it (3,407 MB) is what a run lost its device with at 127-129 s; own windows keep XCL's
+/// window as it is and give each heap exactly its size, and the cap and the list say which heaps.
+///
+/// Values: unset or `0`: none (as before). `1` or `auto`: the sizes the last run with this switch
+/// stored (`<data>/cache/uma_heap_windows*.txt`, the most heaps alive at once outside the coherent
+/// window, each as large as the largest seen; the first run only stores them). `<MB>[,<MB>...]`:
+/// windows of these sizes, in this order. At most `XCL_COHERENT_HEAP_WINDOWS_CAP_MB` in all
+/// (default 4096; below 24 GB of RAM an eighth of it, as `auto_coherent_cap`): a size that would
+/// pass it is left out. Only layouts with free slots (`XCL_UMA_WINDOWS=16`, or 8) have them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum OwnWindows {
+    Off,
+    Learned,
+    Sizes(Vec<usize>),
+}
+
+fn parse_own_windows(v: Option<&str>) -> OwnWindows {
+    let Some(v) = v.map(str::trim).filter(|v| !v.is_empty()) else { return OwnWindows::Off };
+    match v.to_ascii_lowercase().as_str() {
+        "0" | "off" => return OwnWindows::Off,
+        "1" | "auto" => return OwnWindows::Learned,
+        _ => {}
+    }
+    let sizes: Option<Vec<usize>> = v.split(',').map(|mb| mb.trim().parse::<usize>().ok().filter(|&mb| mb > 0).and_then(|mb| mb.checked_mul(1 << 20))).collect();
+    match sizes {
+        Some(sizes) if !sizes.is_empty() => OwnWindows::Sizes(sizes),
+        _ => {
+            crate::xlog_warn!("UMA: XCL_COHERENT_HEAP_WINDOWS={v:?} is not 0, 1, auto or a list of sizes in MB – no windows of their own for the title's GPU heaps");
+            OwnWindows::Off
+        }
+    }
+}
+
+fn own_windows_mode() -> &'static OwnWindows {
+    static MODE: OnceLock<OwnWindows> = OnceLock::new();
+    MODE.get_or_init(|| parse_own_windows(std::env::var("XCL_COHERENT_HEAP_WINDOWS").ok().as_deref()))
+}
+
+/// Whether `XCL_COHERENT_HEAP_WINDOWS` is on (the heaps outside the coherent window are noted).
+pub fn own_windows_on() -> bool {
+    *own_windows_mode() != OwnWindows::Off
+}
+
+/// The most bytes the heaps' own windows take in all (`XCL_COHERENT_HEAP_WINDOWS_CAP_MB`).
+fn own_windows_cap() -> usize {
+    if let Some(mb) = std::env::var("XCL_COHERENT_HEAP_WINDOWS_CAP_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+        return mb.saturating_mul(1 << 20);
+    }
+    auto_coherent_cap(total_physical()).unwrap_or(4096 << 20)
+}
+
+/// The windows for `sizes` (in order) within `cap` bytes in all: each `round_own_window`, one that
+/// would pass the cap left out.
+fn plan_own_windows(sizes: &[usize], cap: usize) -> Vec<usize> {
+    let mut total = 0usize;
+    let mut out = Vec::new();
+    for &bytes in sizes {
+        let w = round_own_window(bytes);
+        if total.saturating_add(w) <= cap {
+            total += w;
+            out.push(w);
+        }
+    }
+    out
+}
+
+fn own_windows_file() -> std::path::PathBuf {
+    let device = if crate::state::config().is_series_s() { "_lockhart" } else { "" };
+    crate::state::data_dir().join("cache").join(format!("uma_heap_windows{device}.txt"))
+}
+
+/// The heap sizes (bytes) a `own_windows_file` keeps: numbers apart by spaces, commas or lines.
+fn stored_own(text: &str) -> Vec<usize> {
+    text.split(|c: char| c.is_whitespace() || c == ',').filter_map(|n| n.parse::<usize>().ok()).filter(|&n| n > 0).collect()
+}
+
+/// The sizes to store when `stored` is stored and `live` (bytes) are alive outside the coherent
+/// window now: both largest first, each place the larger of the two, as many places as the longer
+/// (None: `stored` stays).
+fn merge_own(stored: &[usize], live: &[usize]) -> Option<Vec<usize>> {
+    let (mut a, mut b) = (stored.to_vec(), live.to_vec());
+    a.sort_unstable_by(|x, y| y.cmp(x));
+    b.sort_unstable_by(|x, y| y.cmp(x));
+    let merged: Vec<usize> = (0..a.len().max(b.len())).map(|i| a.get(i).copied().unwrap_or(0).max(b.get(i).copied().unwrap_or(0))).collect();
+    (merged != a).then_some(merged)
+}
+
+/// The heaps' own windows the layout is made with (bytes, in order; empty: none).
+pub fn own_window_sizes() -> Vec<usize> {
+    let sizes = match own_windows_mode() {
+        OwnWindows::Off => return Vec::new(),
+        OwnWindows::Learned => std::fs::read_to_string(own_windows_file()).map_or_else(|_| Vec::new(), |s| stored_own(&s)),
+        OwnWindows::Sizes(sizes) => sizes.clone(),
+    };
+    let cap = own_windows_cap();
+    let plan = plan_own_windows(&sizes, cap);
+    let mb = |v: &[usize]| v.iter().map(|b| (b >> 20).to_string()).collect::<Vec<_>>().join(", ");
+    if sizes.is_empty() {
+        crate::xlog_info!("UMA: XCL_COHERENT_HEAP_WINDOWS: no heap sizes stored yet – this run notes the title's GPU heaps the coherent window has no room for, the next one makes their windows");
+    } else if plan.len() < sizes.len() {
+        crate::xlog_warn!("UMA: XCL_COHERENT_HEAP_WINDOWS: heaps of {} MB asked for, {} MB taken within the cap of {} MB (XCL_COHERENT_HEAP_WINDOWS_CAP_MB)", mb(&sizes), mb(&plan), cap >> 20);
+    }
+    plan
+}
+
+/// The title's GPU heaps alive outside the coherent window (address → bytes), and the sizes stored
+/// in `own_windows_file` (read once).
+static OUTSIDE: Mutex<(BTreeMap<usize, usize>, Option<Vec<usize>>)> = Mutex::new((BTreeMap::new(), None));
+
+/// `XCL_COHERENT_HEAP_WINDOWS` (on): the title made a GPU heap of `bytes` at `addr` that the
+/// coherent window had no room for (`own`: it went to a window of its own).
+/// When the heaps alive outside the window need more than is stored, the next run's windows grow.
+pub fn note_heap_outside(addr: usize, bytes: usize, own: bool) {
+    if !own_windows_on() {
+        return;
+    }
+    let mut g = OUTSIDE.lock().unwrap();
+    g.0.insert(addr, bytes);
+    let live: Vec<usize> = g.0.values().copied().collect();
+    let f = own_windows_file();
+    let stored = g.1.get_or_insert_with(|| std::fs::read_to_string(&f).map_or_else(|_| Vec::new(), |s| stored_own(&s))).clone();
+    let Some(next) = merge_own(&stored, &live) else { return };
+    if let Some(d) = f.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let text = next.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(" ");
+    let _ = std::fs::write(&f, text);
+    g.1 = Some(next.clone());
+    drop(g);
+    let placement = if own {
+        "in a window of its own"
+    } else if existing().is_some_and(|u| u.is_view(addr)) {
+        "in a graphics view window"
+    } else {
+        "in plain memory (no window of its own had room)"
+    };
+    crate::xlog_info!(
+        "UMA: a GPU heap of {} MB {} – the heaps' own windows stored for the next run with XCL_COHERENT_HEAP_WINDOWS=1: {} MB",
+        bytes >> 20,
+        placement,
+        next.iter().map(|b| (b >> 20).to_string()).collect::<Vec<_>>().join(", ")
+    );
+}
+
+/// The title released the memory at `addr`: a heap there no longer counts (`note_heap_outside`).
+pub fn heap_outside_released(addr: usize) {
+    if !own_windows_on() {
+        return;
+    }
+    OUTSIDE.lock().unwrap().0.remove(&addr);
+}
+
+/// Commit free before the title starts for its GPU heaps to go to the coherent window.
+const NEEDS_FOR_COHERENT_HEAPS: usize = 17 << 30;
+
+fn free_commit() -> usize {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 {
+        return usize::MAX;
+    }
+    m.ullAvailPageFile as usize
+}
+
+/// bytes of graphics memory the title asked the coherent window for in this run
+static NOTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// `coherent_file` is read and written under it
+static COHERENT_FILE: Mutex<()> = Mutex::new(());
+/// A run this long has made its GPU heaps (a retail title made all of them in its first 7 s):
+/// what it put in the coherent window by then may lower the stored size (`settled_need`). A run
+/// that ends sooner only ever grows it: one cut short before its heaps would leave the next
+/// run's window too small for them.
+const SETTLED: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How long a run is before its coherent need may lower the size stored for every heap in the
+/// window (`settled_need`): a run that got this far has loaded a level.
+const SETTLED_ALL: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// The size to store for `route` when `before` is stored and the run put `run` in the coherent
+/// window by `SETTLED` (None: `before` stays). A setting that sends heaps to the sparse windows
+/// lowers it, where a size measured with more in the window cost video memory for nothing, and by
+/// half at most per run. With every heap in the window (`all`: Some(asked, largest), the bytes the
+/// run asked for in all and its largest heap, by `SETTLED_ALL`; None: it only grows) it is lowered
+/// only by a run that asked for at least as much as is stored in all and had less alive at once
+/// (it freed heaps it made: the size stored was the sum of all it ever asked for before
+/// `coherent_shrink`), by half at most, and never under its largest heap. A run that stays in the
+/// menu has asked for a part of the heaps a level makes by then, and from a size lowered to it the
+/// heaps of the next run that loads one would not fit and go to plain memory (no image).
+fn settled_need(route: &str, before: usize, run: usize, all: Option<(usize, usize)>) -> Option<usize> {
+    if route.starts_with("sparse") {
+        return (run < before).then(|| run.max(before / 2));
+    }
+    let (asked, largest) = all.filter(|_| route == ALL_HEAPS)?;
+    (asked >= before && run < before).then(|| run.max(before / 2).max(largest)).filter(|&next| next < before)
+}
+
+/// `XCL_COHERENT_SHRINK=0`: the title's graphics memory for the coherent window is what it asked
+/// for in all (a heap it frees still counts) and a run with every heap in the window never lowers
+/// the stored size, as before. Otherwise a freed heap no longer counts (`kernelx`: the most alive
+/// at once is stored, with the holes freed heaps left below the window's highest block, `holes`,
+/// so the same placement fits again and a heap that did not fit grows it), and a long run lowers
+/// it (`settled_need`).
+pub fn coherent_shrink() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("XCL_COHERENT_SHRINK").map_or(true, |v| v.trim() != "0");
+        crate::xlog_info!(
+            "UMA: XCL_COHERENT_SHRINK={} – the coherent window's stored size is {}",
+            u8::from(on),
+            if on { "the most of the title's GPU heaps alive at once, and a long run lowers it by half at most (0: all it asked for)" } else { "all the title asked for" }
+        );
+        on
+    })
+}
+
+/// bytes of GPU heaps the title asked the coherent window for in this run in all, and the largest
+static HEAPS_ASKED: [std::sync::atomic::AtomicUsize; 2] = [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
+
+/// The title asked for a GPU heap of `bytes` for the coherent window (it may not fit there).
+pub fn note_coherent_heap(bytes: usize) {
+    HEAPS_ASKED[0].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+    HEAPS_ASKED[1].fetch_max(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The title has asked for `bytes` of graphics memory XCL places in the coherent window so far
+/// in this run (0: its GPU heaps all went to the sparse windows): the next run makes the window
+/// that large (this one has the size it was made with).
+pub fn note_coherent_need(bytes: usize) {
+    let prev = NOTED.fetch_max(bytes, std::sync::atomic::Ordering::Relaxed);
+    static SETTLE: std::sync::Once = std::sync::Once::new();
+    SETTLE.call_once(|| {
+        let _ = std::thread::Builder::new().name("xcl-uma-coherent".into()).spawn(|| {
+            std::thread::sleep(SETTLED);
+            settle_coherent_need(false);
+            if coherent_shrink() {
+                std::thread::sleep(SETTLED_ALL.saturating_sub(SETTLED));
+                settle_coherent_need(true);
+            }
+        });
+    });
+    if bytes <= prev {
+        return;
+    }
+    let _g = COHERENT_FILE.lock().unwrap();
+    let route = crate::hle::kernelx::coherent_heaps_route();
+    let f = coherent_file(&route);
+    if bytes > std::fs::read_to_string(&f).map_or(0, |s| stored_need(&s)) {
+        if let Some(d) = f.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        let _ = std::fs::write(&f, bytes.to_string());
+        let cap = max_coherent_bytes(configured_runtime_windows());
+        crate::xlog_info!("UMA: the title's graphics memory for the coherent window: {} MB (up to {} MB from the next run)", bytes >> 20, (bytes + RUNTIME_COMMITTED_CAP).min(cap) >> 20);
+    }
+}
+
+/// `SETTLED` into the run (`SETTLED_ALL` with `long`: every heap in the window only): the size
+/// stored for this run's `XCL_COHERENT_HEAPS` comes down towards what the run put in the coherent
+/// window (`settled_need`).
+fn settle_coherent_need(long: bool) {
+    let _g = COHERENT_FILE.lock().unwrap();
+    let run = NOTED.load(std::sync::atomic::Ordering::Relaxed);
+    let route = crate::hle::kernelx::coherent_heaps_route();
+    if long && route != ALL_HEAPS {
+        return;
+    }
+    let f = coherent_file(&route);
+    let before = std::fs::read_to_string(&f).map_or(0, |s| stored_need(&s));
+    let all = long.then(|| (HEAPS_ASKED[0].load(std::sync::atomic::Ordering::Relaxed), HEAPS_ASKED[1].load(std::sync::atomic::Ordering::Relaxed)));
+    if let Some(next) = settled_need(&route, before, run, all) {
+        let _ = std::fs::write(&f, next.to_string());
+        crate::xlog_info!(
+            "UMA: this run put {} MB of the title's graphics memory in the coherent window, {} MB were stored for '{route}' (XCL_COHERENT_HEAPS): the next run makes it {} MB",
+            run >> 20,
+            before >> 20,
+            (next + RUNTIME_COMMITTED_CAP).min(max_coherent_bytes(configured_runtime_windows())) >> 20
+        );
+    }
+}
+
+impl Uma {
+    /// The first committed coherent window (None: none).
+    pub fn committed_window(&self) -> Option<usize> {
+        (0..self.kinds.len()).find(|&k| self.is_committed_window(k))
+    }
+}
+
+/// The title's graphics memory (created on first use; `XCL_UMA_MB`, default 2048;
+/// `XCL_UMA_WINDOWS=4|8|16`, default 4, with 8/16 requiring `XCL_HEAP_WINDOWS=1`).
+/// Per-window write-watched sub-ranges of mixed driver windows (`XCL_UMA_DRIVER=mixed:...`): only
+/// their CUSTOM segments are write-watched, not the GPU_UPLOAD one.
+static DRIVER_WATCH_SEGMENTS: Mutex<Vec<(usize, Vec<(usize, usize)>)>> = Mutex::new(Vec::new());
+
+/// Window `k` was remade as several driver-heap segments; only `segs` are write-watched.
+pub fn set_driver_watch_segments(k: usize, segs: Vec<(usize, usize)>) {
+    let mut g = DRIVER_WATCH_SEGMENTS.lock().unwrap();
+    if let Some(entry) = g.iter_mut().find(|(wk, _)| *wk == k) {
+        entry.1 = segs;
+    } else {
+        g.push((k, segs));
+    }
+}
+
+fn driver_watch_segments(k: usize) -> Option<Vec<(usize, usize)>> {
+    let g = DRIVER_WATCH_SEGMENTS.lock().unwrap();
+    g.iter().find(|(wk, _)| *wk == k).map(|(_, segs)| segs.clone())
+}
+
+pub fn get() -> Option<&'static Uma> {
+    GLOBAL
+        .get_or_init(|| {
+            let mb = std::env::var("XCL_UMA_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(2048);
+            let req = configured_runtime_windows();
+            let coherent = coherent_hint_for(req);
+            // (the layout without the heaps' own windows has the window it had without the switch)
+            let coherent_alone = coherent;
+            let own = if req > MAX_WINDOWS { own_window_sizes() } else { Vec::new() };
+            // (the size stored for the coherent window counts the heaps the own windows take now:
+            // without `XCL_COHERENT_MB` it is that much smaller, XCL's 512 MB at least)
+            let coherent = match own.iter().sum::<usize>() {
+                0 => coherent,
+                _ if std::env::var("XCL_COHERENT_MB").is_ok() => coherent,
+                own => coherent.saturating_sub(own).max(RUNTIME_COMMITTED_CAP.min(coherent)),
+            };
+            let u = if req > MAX_WINDOWS {
+                Uma::for_runtime_windows_with_heaps((mb << 20).max(coherent), coherent, req, &own)
+                    .or_else(|| {
+                        // (their commit refused: the layout as before)
+                        if own.is_empty() {
+                            return None;
+                        }
+                        crate::xlog_warn!("UMA: XCL_COHERENT_HEAP_WINDOWS: the layout with the heaps' own windows ({} MB) could not be reserved – without them", own.iter().sum::<usize>() >> 20);
+                        Uma::for_runtime_windows((mb << 20).max(coherent_alone), coherent_alone, req)
+                    })
+                    .or_else(|| {
+                        crate::xlog_error!(
+                            "UMA: XCL_UMA_WINDOWS={req} asked for, but {req} aligned windows ({} GiB) could not be reserved below 1 TiB – falling back to {MAX_WINDOWS}: {}",
+                            req * 4,
+                            if view_windows(req) > 0 {
+                                "GPU views of the title's memory stay outside the windows and shaders read 0 there (an empty 3D world)"
+                            } else {
+                                "the extra windows are not there"
+                            }
+                        );
+                        let fallback = coherent_hint_for(MAX_WINDOWS);
+                        Uma::for_runtime_with((mb << 20).max(fallback), fallback)
+                    })
+            } else {
+                Uma::for_runtime_with((mb << 20).max(coherent), coherent)
+            };
+            match &u {
+                Some(u) => {
+                    let sparse_n = (0..u.shader_windows()).filter(|&k| u.is_sparse_window(k)).count();
+                    // (the heaps' own windows, `XCL_COHERENT_HEAP_WINDOWS`, are logged apart below)
+                    let coh_n = (0..u.shader_windows()).filter(|&k| u.is_committed_window(k) && !u.is_own_window(k)).count();
+                    let view_n = (0..u.shader_windows()).filter(|&k| u.is_view_window(k)).count();
+                    crate::xlog_info!(
+                        "UMA: {} sparse VRAM window(s) ({} GiB VA) + {} coherent window(s) ({} MB) + {} view window(s) for GPU views at {:#x}",
+                        sparse_n,
+                        sparse_n * 4,
+                        coh_n,
+                        u.coherent_size() >> 20,
+                        view_n,
+                        u.base()
+                    );
+                    let own = u.own_windows();
+                    if !own.is_empty() {
+                        crate::xlog_info!(
+                            "UMA: XCL_COHERENT_HEAP_WINDOWS: {} window(s) of their own for the title's GPU heaps the coherent window has no room for: {} ({} MB in all, committed now)",
+                            own.len(),
+                            own.iter().map(|&(k, a, n)| format!("window {k} at {a:#x} {} MB", n >> 20)).collect::<Vec<_>>().join(", "),
+                            own.iter().map(|w| w.2).sum::<usize>() >> 20
+                        );
+                    } else if own_windows_on() {
+                        crate::xlog_info!("UMA: XCL_COHERENT_HEAP_WINDOWS: no windows of their own for the title's GPU heaps in this layout (none stored or asked for, or no free slot: XCL_UMA_WINDOWS=16 has them)");
+                    }
+                }
+                None => crate::xlog_warn!("UMA: could not reserve {mb} MB at a 4 GiB-aligned address – plain allocations"),
+            }
+            u
+        })
+        .as_ref()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Arena blocks come from XCL's pool while the title holds the rest of window 0, and go
+    /// back to it when freed.
+    #[test]
+    fn arena_blocks_come_from_the_pool_when_the_title_took_the_rest() {
+        let u = Uma::with_windows(1, 8 << 20).unwrap();
+        u.reserve_pool(4 * ARENA_BLOCK);
+        // the pool is the window's end: the title's first allocation is still its start
+        assert_eq!(u.pool.lock().unwrap().1, u.base() + (8 << 20));
+        assert_eq!(u.alloc(GRAIN, GRAIN).map(|p| p as usize), Some(u.base()));
+        // the title takes everything else
+        let mut title = Vec::new();
+        while let Some(p) = u.alloc(GRAIN, GRAIN) {
+            title.push(p as usize);
+        }
+        assert!(u.alloc_in(0, ARENA_BLOCK, GRAIN).is_none());
+        let (mut a, mut blocks) = (Arena::default(), Vec::new());
+        for _ in 0..4 * (ARENA_BLOCK / 256) {
+            a.take(&u, 200, 256, &mut blocks).expect("a piece from the pool");
+        }
+        assert_eq!(blocks.len(), 4);
+        assert!(a.take(&u, 200, 256, &mut blocks).is_none(), "pool used up, the rest is the title's");
+        for b in blocks.drain(..) {
+            assert!(u.free(b));
+        }
+        let mut a = Arena::default();
+        assert!(a.take(&u, 200, 256, &mut blocks).is_some(), "freed blocks are back in the pool");
+    }
+
+    /// Many small pieces share a block (aligned, disjoint); a large one gets its own.
+    #[test]
+    fn arena_cuts_blocks_into_aligned_pieces() {
+        let u = Uma::with_windows(1, 4 << 20).unwrap();
+        let (mut a, mut blocks) = (Arena::default(), Vec::new());
+        let mut got = Vec::new();
+        for k in 0..1000usize {
+            let n = 16 + (k % 7) * 40;
+            let p = a.take(&u, n, 256, &mut blocks).unwrap() as usize;
+            assert_eq!(p % 256, 0);
+            assert_eq!(u.window_of(p), Some(0));
+            got.push((p, n));
+        }
+        got.sort_unstable();
+        assert!(got.windows(2).all(|w| w[0].0 + w[0].1 <= w[1].0), "pieces overlap");
+        // 1000 pieces of at most 256 aligned bytes: 1000 · 256 B = 4 blocks, not 1000 grains
+        assert_eq!(blocks.len(), (1000 * 256usize).div_ceil(ARENA_BLOCK));
+        let big = a.take(&u, ARENA_BLOCK, 256, &mut blocks).unwrap() as usize;
+        assert_eq!(blocks.last(), Some(&big));
+        for b in blocks {
+            assert!(u.free(b));
+        }
+        assert_eq!(u.used(), 0);
+    }
+
+    #[test]
+    fn windows_are_4_gib_apart_and_allocations_stay_inside() {
+        let u = Uma::with_windows(2, 4 << 20).unwrap();
+        assert_eq!(u.base() % (MAX_WINDOWS * WINDOW), 0, "16 GiB alignment");
+        assert_eq!((u.windows(), u.size()), (2, 8 << 20));
+        let a = u.alloc(3 << 20, 0).unwrap() as usize;
+        let b = u.alloc(3 << 20, 0).unwrap() as usize; // no room left in window 0
+        assert_eq!(u.window_of(a), Some(0));
+        assert_eq!(u.window_of(b), Some(1));
+        assert_eq!(b, u.base() + WINDOW);
+        assert_eq!((b >> 32) & 3, 1, "window from the high address bits");
+        assert!(u.alloc_in(0, 2 << 20, 0).is_none(), "window 0 full");
+        assert!(u.alloc(2 << 20, 0).is_none());
+        unsafe { *(b as *mut u32) = 7 };
+        assert!(u.free(a) && u.free(b));
+        assert!(!u.contains(u.base() + (4 << 20)) && !u.contains(u.base() + 2 * WINDOW));
+    }
+
+    #[test]
+    fn contending_coherent_allocations_share_one_reserve_check() {
+        let u = Uma::with_windows(1, 3 * GRAIN).unwrap();
+        let start = std::sync::Barrier::new(3);
+        let keep = 2 * GRAIN;
+        let allocations = std::thread::scope(|scope| {
+            let allocate = || {
+                start.wait();
+                u.alloc_leaving_coherent_room(GRAIN - 1, GRAIN, keep).map(|p| p as usize)
+            };
+            let first = scope.spawn(allocate);
+            let second = scope.spawn(allocate);
+            start.wait();
+            [first.join().unwrap(), second.join().unwrap()]
+        });
+
+        assert_eq!(allocations.iter().flatten().count(), 1);
+        assert_eq!(u.coherent_room(), keep);
+        assert!(u.free(allocations.into_iter().flatten().next().unwrap()));
+        assert_eq!(u.coherent_room(), 3 * GRAIN);
+    }
+
+    #[test]
+    fn alloc_free_coalesce() {
+        // without XCL's arena pool (`Uma::new` takes it at the start of window 0)
+        let u = Uma::with_windows(1, 16 << 20).unwrap();
+        assert_eq!(u.base() & 0xFFFF_FFFF, 0, "4 GiB alignment");
+        let a = u.alloc(100, 0).unwrap() as usize;
+        let b = u.alloc(0x2_0000, 0).unwrap() as usize;
+        let c = u.alloc(0x1_0000, 0x10_0000).unwrap() as usize;
+        assert_eq!(a, u.base());
+        assert_eq!(b, u.base() + GRAIN);
+        assert_eq!(c % 0x10_0000, 0, "alignment");
+        assert_eq!(u.used(), 4 * GRAIN);
+        unsafe { *(b as *mut u32) = 0xDEAD };
+        assert!(u.free(b) && !u.free(b) && !u.free(12345));
+        assert!(u.free(a));
+        // a + b coalesced: a 3-grain block fits at the base again, zeroed
+        let d = u.alloc(3 * GRAIN, 0).unwrap() as usize;
+        assert_eq!(d, u.base());
+        assert_eq!(unsafe { *((d + GRAIN) as *const u32) }, 0);
+        assert!(u.free(c) && u.free(d));
+        assert_eq!(u.used(), 0);
+        // everything merged back into one range
+        assert!(u.alloc(16 << 20, 0).is_some());
+    }
+
+    /// Only handed-out blocks are the title's memory: an address in a window's range that is
+    /// not one (a PC GPU address by number) is not.
+    #[test]
+    fn title_addresses_are_blocks_handed_out() {
+        let u = Uma::new(16 << 20).unwrap();
+        let a = u.alloc(0x2_0000, 0).unwrap() as usize;
+        assert!(u.is_title_address(a) && u.is_title_address(a + 0x1_FFFF));
+        assert!(!u.is_title_address(a + 0x2_0000) && !u.is_title_address(u.base() + (8 << 20)));
+        assert!(!u.is_title_address(u.base() - 1) && !u.is_title_address(u.base() + (32 << 20)));
+        assert!(u.free(a));
+        assert!(!u.is_title_address(a));
+    }
+
+    /// XDefiant's first reservation is 8 GiB + 4 MiB, more than windows 1..2 hold: it has to go
+    /// across window 0 without taking the room its 32-bit descriptor heaps need there.
+    #[test]
+    fn a_reservation_larger_than_windows_1_and_2_leaves_window_0_room_for_descriptor_heaps() {
+        let u = Uma::for_runtime(16 << 20).unwrap();
+        let big = 0x2_0041_0000;
+        let r = u.sparse_reserve(big).unwrap();
+        let heap = 442_368 * 32;
+        let (d, ld) = u.sparse_alloc_in(0, heap, 256).expect("a descriptor heap in window 0");
+        assert_eq!(u.window_of(d), Some(0));
+        assert!(d + ld <= r || d >= r + big, "the heap is not inside the title's reservation");
+        assert_ne!(d, u.base(), "no descriptor table at console address 0");
+        let (x, _) = u.sparse_alloc(0x2_0000, 0).expect("the title's graphics memory after its reservation");
+        assert!(x >= r + big || x + 0x2_0000 <= r);
+        assert_eq!(u.sparse_release(x), Some(0x2_0000));
+        assert_eq!(u.sparse_release(d), Some(ld));
+        assert_eq!(u.sparse_release(r), Some(big));
+        assert_eq!(u.sparse_used(), 0);
+    }
+
+    #[test]
+    fn sparse_first_fit_keeps_the_range_crossing_the_lower_bound() {
+        let lo = WINDOW;
+        let hi = lo + 10 * GRAIN;
+        let mut ranges = (
+            BTreeMap::from([
+                (GRAIN, GRAIN),
+                (lo - GRAIN, 4 * GRAIN),
+                (lo + 4 * GRAIN, 4 * GRAIN),
+                (hi, 4 * GRAIN),
+            ]),
+            BTreeMap::new(),
+        );
+
+        // The range that starts before lo wins over the later range.
+        assert_eq!(take_sparse_in(&mut ranges, lo, hi, 2 * GRAIN, GRAIN, true), Some(lo));
+        assert_eq!(ranges.0.get(&(lo - GRAIN)), Some(&GRAIN));
+        assert_eq!(ranges.0.get(&(lo + 2 * GRAIN)), Some(&GRAIN));
+        // The remaining one-grain hole is too small. The next aligned fit is later.
+        assert_eq!(take_sparse_in(&mut ranges, lo, hi, 2 * GRAIN, 4 * GRAIN, true), Some(lo + 4 * GRAIN));
+        let after = ranges.clone();
+        assert_eq!(take_sparse_in(&mut ranges, lo, hi, 3 * GRAIN, GRAIN, true), None);
+        assert_eq!(ranges, after);
+    }
+
+    #[test]
+    fn sparse_first_fit_skips_a_window_boundary_only_when_requested() {
+        let lo = WINDOW - GRAIN;
+        let hi = WINDOW + 2 * GRAIN;
+        let ranges = BTreeMap::from([(GRAIN, GRAIN), (lo - GRAIN, 4 * GRAIN), (hi + GRAIN, GRAIN)]);
+        let mut single = (ranges.clone(), BTreeMap::new());
+        let mut cross = (ranges, BTreeMap::new());
+        assert_eq!(take_sparse_in(&mut single, lo, hi, 2 * GRAIN, GRAIN, true), Some(WINDOW));
+        assert_eq!(take_sparse_in(&mut cross, lo, hi, 2 * GRAIN, GRAIN, false), Some(lo));
+    }
+
+    #[test]
+    fn runtime_layout_places_sparse_in_0_to_2_and_committed_in_3() {
+        let u = Uma::for_runtime(16 << 20).unwrap();
+        assert_eq!(u.base() % (MAX_WINDOWS * WINDOW), 0);
+        assert_eq!(u.shader_windows(), 4);
+        assert_eq!(u.windows(), 1);
+        assert!(u.is_sparse_window(0) && u.is_sparse_window(1) && u.is_sparse_window(2));
+        assert!(u.is_committed_window(3));
+
+        // Committed allocations land in window 3
+        let c = u.alloc(0x2_0000, 0).unwrap() as usize;
+        assert_eq!(u.window_of(c), Some(3));
+        assert!(u.is_committed(c) && !u.is_sparse(c) && u.is_title_address(c));
+        assert!(u.free(c));
+
+        // First sparse_alloc lands in window 0, after the descriptor range
+        let (a, la) = u.sparse_alloc(0x2_0000, 0).unwrap();
+        assert_eq!(a, u.base() + GRAIN + DESC_HEADROOM);
+        assert_eq!(la, 0x2_0000);
+        assert_eq!(u.window_of(a), Some(0));
+        assert!(u.is_sparse(a) && u.is_title_address(a));
+
+        // sparse_alloc_in(0, ...) stays inside window 0
+        let (d, ld) = u.sparse_alloc_in(0, 4096, 256).unwrap();
+        assert_eq!(u.window_of(d), Some(0));
+        assert_eq!(ld, GRAIN);
+
+        // Large sparse_reserve prefers window 1+
+        let r = u.sparse_reserve(256 << 20).unwrap();
+        assert_eq!(u.window_of(r), Some(1));
+
+        // Release and coalesce
+        assert_eq!(u.sparse_release(a), Some(la));
+        assert_eq!(u.sparse_release(d), Some(ld));
+        assert_eq!(u.sparse_release(r), Some(256 << 20));
+        assert_eq!(u.sparse_used(), 0);
+        assert!(!u.is_title_address(a));
+
+        // Allocations <= 4 GiB never straddle a window boundary, and DESC_HEADROOM is preserved
+        let fill_w0 = WINDOW - DESC_HEADROOM - GRAIN;
+        let (x, _) = u.sparse_alloc(fill_w0, GRAIN).unwrap();
+        assert_eq!(x, u.base() + GRAIN + DESC_HEADROOM);
+        let (y, _) = u.sparse_alloc(GRAIN, GRAIN).unwrap();
+        assert_eq!(u.window_of(y), Some(1), "overflows to window 1 before touching window 0 descriptor headroom");
+        let (desc, _) = u.sparse_alloc_in(0, GRAIN, GRAIN).unwrap();
+        assert_eq!(u.window_of(desc), Some(0), "descriptor headroom in window 0 remains available");
+        assert_eq!(u.sparse_release(x), Some(fill_w0));
+        assert_eq!(u.sparse_release(y), Some(GRAIN));
+        assert_eq!(u.sparse_release(desc), Some(GRAIN));
+        assert_eq!(u.sparse_used(), 0);
+        // Contiguous sparse windows 0..2 are reported as one OS watch region; window 3 as another.
+        assert_eq!(u.watch_regions(), vec![(u.base(), 3 * WINDOW), (u.base() + 3 * WINDOW, 16 << 20)]);
+    }
+
+    /// Whether Windows has nothing at `p` (MEM_FREE: it may place an allocation there).
+    fn free_at(p: usize) -> bool {
+        use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_FREE};
+        let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let n = unsafe { VirtualQuery(p as *const std::ffi::c_void, &mut m, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) };
+        n != 0 && m.State == MEM_FREE
+    }
+
+    #[test]
+    fn runtime_layout_supports_eight_and_sixteen_heap_windows() {
+        for windows in [8usize, MAX_HEAP_WINDOWS] {
+            let u = Uma::for_runtime_windows(16 << 20, RUNTIME_COMMITTED_CAP, windows).expect("expanded UMA aperture");
+            let aperture = windows * WINDOW;
+            assert_eq!(u.base() % aperture, 0, "base must be {windows}*4 GiB aligned");
+            assert!(u.base() + aperture <= (1usize << 40), "expanded aperture must fit below 40-bit VA limit");
+            assert_eq!(u.shader_windows(), windows);
+            assert_eq!(u.windows(), 1);
+            // Sparse VA stays capped at 3 windows (12 GiB) so huge startup heaps stay off sparse VRAM.
+            for k in 0..MAX_RUNTIME_SPARSE_WINDOWS {
+                assert!(u.is_sparse_window(k), "window {k} should be sparse");
+            }
+            assert_eq!(u.committed_window(), Some(MAX_RUNTIME_SPARSE_WINDOWS));
+            // 8 windows: the trailing windows stay unreserved; 16: views right after the coherent
+            // window, the rest kept empty (and reserved: `sixteen_windows_reserve_the_whole_aperture`)
+            let views = MAX_RUNTIME_SPARSE_WINDOWS + 1..MAX_RUNTIME_SPARSE_WINDOWS + 1 + view_windows(windows);
+            for k in (MAX_RUNTIME_SPARSE_WINDOWS + 1)..windows {
+                assert!(!u.is_sparse_window(k) && !u.is_committed_window(k), "window {k} holds no CPU memory");
+                assert_eq!(u.is_view_window(k), views.contains(&k), "window {k}: a view window in 16 only");
+            }
+            let c = u.alloc(0x2_0000, 0).unwrap() as usize;
+            assert_eq!(u.window_of(c), Some(MAX_RUNTIME_SPARSE_WINDOWS));
+            assert!(u.free(c));
+            // Window 1..2 hold large reservations while preserving window 0 descriptor headroom; >12 GiB overflows cleanly.
+            let big = 2 * WINDOW;
+            let r = u.sparse_reserve(big).expect("8 GiB reservation in sparse windows 1..2");
+            assert_eq!(u.window_of(r), Some(1));
+            assert!(u.sparse_reserve(4 * WINDOW).is_none(), "reservations beyond 12 GiB sparse cap must overflow to host RAM");
+            let (d, ld) = u.sparse_alloc_in(0, GRAIN, GRAIN).expect("window 0 descriptor headroom intact");
+            assert_eq!(u.window_of(d), Some(0));
+            assert_eq!(u.sparse_release(d), Some(ld));
+            assert_eq!(u.sparse_release(r), Some(big));
+            assert_eq!(u.sparse_used(), 0);
+            assert_eq!(
+                u.watch_regions(),
+                vec![
+                    (u.base(), MAX_RUNTIME_SPARSE_WINDOWS * WINDOW),
+                    (u.base() + MAX_RUNTIME_SPARSE_WINDOWS * WINDOW, 16 << 20),
+                ]
+            );
+        }
+    }
+
+    /// The Series X run's plan (`XCL_UMA_WINDOWS=16`, 4095 MB, a 512 MB coherent window) and where
+    /// its first graphics memory goes: 3 sparse windows, the coherent one, 6 view windows, 6
+    /// empty, and its GPU heaps of 1172 / 2199 / 563 / 596 MB and its 38 MB view heap at the
+    /// addresses that run logged (0xf2e00000 into window 0). Nothing of the title memory size
+    /// goes into the plan: the Series S profile gets the same one.
+    #[test]
+    fn the_series_x_plan_is_pinned() {
+        let u = Uma::for_runtime_windows(4095 << 20, RUNTIME_COMMITTED_CAP, MAX_HEAP_WINDOWS).expect("16-window aperture");
+        let b = u.base();
+        assert_eq!(b % (MAX_HEAP_WINDOWS * WINDOW), 0);
+        use WindowKind::*;
+        let mut kinds = vec![Sparse, Sparse, Sparse, Committed(512 << 20)];
+        kinds.extend([View; VIEW_WINDOWS]);
+        kinds.extend([None; 6]);
+        assert_eq!(u.kinds, kinds);
+        assert_eq!((u.shader_windows(), u.windows(), u.size()), (16, 1, 512 << 20));
+        assert_eq!(u.desc_range(), Some((b + GRAIN, b + GRAIN + DESC_HEADROOM)));
+        assert_eq!((u.title_sparse_start(), u.sparse_end()), (b + 0x2001_0000, b + 3 * WINDOW));
+        for (p, k) in [(0xf2e0_0000, Some(0)), (WINDOW + 0x140_0000, Some(1)), (3 * WINDOW, Some(3)), (3 * WINDOW + (512 << 20), Option::None), (4 * WINDOW, Some(4)), (10 * WINDOW, Option::None)] {
+            assert_eq!(u.window_of(b + p), k, "{p:#x}");
+        }
+        // the GPU heaps (2 MB pages, rounded as `kernelx::VirtualAlloc` does), then the view heap
+        let at: Vec<usize> = [1172usize, 2199, 563, 596].iter().map(|&mb| u.sparse_alloc((mb << 20).next_multiple_of(2 << 20), 2 << 20).unwrap().0 - b).collect();
+        assert_eq!(at, [0x2020_0000, 0x6960_0000, WINDOW, WINDOW + (564 << 20)]);
+        assert_eq!(u.sparse_alloc(0x260_0000, GRAIN).map(|(a, _)| a - b), Some(0xf2e0_0000));
+        // the home of the Series X run's page pool (99776 pages: more than a window) goes where it went
+        let pool = 99776 * GRAIN;
+        let above = u.sparse_alloc_above(pool, GRAIN);
+        assert_eq!(above.map(|(a, n)| (a - b, n)), Some((WINDOW + (1160 << 20), pool)));
+        assert_eq!(u.sparse_release(above.unwrap().0), Some(pool));
+        assert_eq!(u.sparse_alloc(pool, GRAIN), above);
+    }
+
+    /// Memory no shader addresses with 32 bits keeps out of window 0 while windows 1+ have room,
+    /// and gets window 0 when they have none; above a window it goes as `sparse_alloc`'s.
+    #[test]
+    fn sparse_alloc_above_keeps_window_0_for_the_title() {
+        let u = Uma::for_runtime_windows(16 << 20, RUNTIME_COMMITTED_CAP, MAX_HEAP_WINDOWS).expect("16-window aperture");
+        let b = u.base();
+        let (h, n) = u.sparse_alloc_above(664 << 20, GRAIN).unwrap();
+        assert_eq!((h, n), (b + WINDOW, 664 << 20));
+        // window 0 still has the room a 38 MB view heap needs after 2.9 GB of GPU heaps
+        let heaps = u.sparse_alloc(2892 << 20, 2 << 20).unwrap();
+        assert_eq!(u.window_of(heaps.0), Some(0));
+        assert_eq!(u.sparse_alloc(0x260_0000, GRAIN).map(|(a, _)| u.window_of(a)), Some(Some(0)));
+        let used = (2892 << 20) + 0x260_0000;
+        assert_eq!(u.sparse_free_in(0), (WINDOW - 0x2001_0000 - used, WINDOW - 0x2020_0000 - used));
+        assert_eq!(u.sparse_free_in(1), (WINDOW - (664 << 20), WINDOW - (664 << 20)));
+        // windows 1..2 full: window 0
+        let rest = u.sparse_reserve(2 * WINDOW - (664 << 20)).unwrap();
+        assert_eq!(u.window_of(rest), Some(1));
+        let (w0, _) = u.sparse_alloc_above(GRAIN, GRAIN).unwrap();
+        assert_eq!(u.window_of(w0), Some(0));
+        assert!(w0 >= u.title_sparse_start(), "never the descriptor headroom");
+        assert!(u.sparse_alloc_above(WINDOW + GRAIN, GRAIN).is_none(), "no room above a window");
+    }
+
+    /// After physical page homes (`sparse_alloc_above`) take the start of window 1, a title
+    /// `sparse_reserve` of at most one window that no longer fits in window 1 lands wholly in
+    /// window 2 instead of straddling the window 1 / window 2 boundary; smaller reservations
+    /// still fit in window 1, fragmented windows 1+ still fall back to cross-window placement
+    /// without cluttering window 0, and overflow sizes return `None`.
+    #[test]
+    fn sparse_reserve_keeps_single_window_reservations_inside_one_window() {
+        let u = Uma::for_runtime_windows(16 << 20, RUNTIME_COMMITTED_CAP, MAX_HEAP_WINDOWS).expect("16-window aperture");
+        let b = u.base();
+        // Series S layout: 2892 MiB GPU heaps + 38 MiB view heap in window 0, 664 MiB homes in window 1.
+        let (heaps, _) = u.sparse_alloc(2892 << 20, 2 << 20).unwrap();
+        let (homes, _) = u.sparse_alloc_above(664 << 20, GRAIN).unwrap();
+        let (view_heap, _) = u.sparse_alloc(0x260_0000, GRAIN).unwrap();
+        assert_eq!((u.window_of(heaps), u.window_of(homes), u.window_of(view_heap)), (Some(0), Some(1), Some(0)));
+
+        // A ~3.42 GiB reservation exceeds window 1's remaining 3432 MiB and lands wholly in window 2.
+        let arena = 3500 << 20;
+        let r = u.sparse_reserve(arena).expect("single-window reservation in window 2");
+        assert_eq!(r, b + 2 * WINDOW);
+        assert_eq!((u.window_of(r), u.window_of(r + arena - 1)), (Some(2), Some(2)));
+
+        // Smaller reservations still fit in window 1's remaining tail without touching window 0.
+        let small = 256 << 20;
+        let s = u.sparse_reserve(small).expect("fits in window 1 tail");
+        assert_eq!((u.window_of(s), u.window_of(s + small - 1)), (Some(1), Some(1)));
+
+        for p in [s, r, homes] {
+            assert!(u.sparse_release(p).is_some());
+        }
+
+        // Fragmented windows 1+ (2 GiB free at end of window 1 + 2 GiB free at start of window 2):
+        // a 3 GiB reservation still succeeds via cross-window fallback in windows 1+ without touching window 0.
+        let (w1_head, _) = u.sparse_alloc_above(2 << 30, GRAIN).unwrap();
+        let (w2_head, _) = u.sparse_alloc_in(2, 2 << 30, GRAIN).unwrap();
+        let (w2_tail, _) = u.sparse_alloc_in(2, 2 << 30, GRAIN).unwrap();
+        assert_eq!(u.sparse_release(w2_head), Some(2 << 30));
+        let cross = 3 << 30;
+        let c = u.sparse_reserve(cross).expect("cross-window fallback in windows 1+");
+        assert_eq!((u.window_of(c), u.window_of(c + cross - 1)), (Some(1), Some(2)));
+
+        assert_eq!(u.sparse_reserve(usize::MAX), None);
+
+        for p in [c, w2_tail, w1_head, view_heap, heaps] {
+            assert!(u.sparse_release(p).is_some());
+        }
+        assert_eq!(u.sparse_used(), 0);
+    }
+
+    /// With 16 windows nothing of Windows' lands in the aperture: shaders read every window of
+    /// it, and a window without memory of its own once read whatever Windows had put there.
+    #[test]
+    fn sixteen_windows_reserve_the_whole_aperture() {
+        let u = Uma::for_runtime_windows(16 << 20, RUNTIME_COMMITTED_CAP, MAX_HEAP_WINDOWS).expect("16-window aperture");
+        let base = u.base();
+        let coh = u.committed_window().unwrap();
+        let (c, c_len) = u.window(coh);
+        // each window's start and end, the coherent window's uncommitted tail
+        let mut probes: Vec<usize> = (0..MAX_HEAP_WINDOWS).flat_map(|k| [base + k * WINDOW, base + (k + 1) * WINDOW - 1]).collect();
+        probes.push(c + c_len);
+        for &p in &probes {
+            assert!(!free_at(p), "{:#x} (window {}) is free: Windows may place memory there", p, (p - base) / WINDOW);
+        }
+        // the view windows and the empty ones are no CPU memory and nobody's write-watched region
+        for k in coh + 1..MAX_HEAP_WINDOWS {
+            let p = base + k * WINDOW + 0x1234;
+            assert!(!u.contains(p) && !u.is_sparse(p) && !u.is_committed(p) && !u.is_gpu_copy(p) && !u.is_title_address(p), "window {k}");
+            assert!(!u.is_sparse_window(k) && !u.is_committed_window(k));
+            assert_eq!(u.window_of(p).is_some(), u.is_view_window(k), "window {k}: only view windows are windows of their own");
+        }
+        assert!(u.watch_regions().iter().all(|&(a, n)| a + n <= c + c_len), "{:x?}", u.watch_regions());
+    }
+
+    /// The 16-window layout upstream makes by default (`XCL_SPARSE_WINDOWS=4`,
+    /// `XCL_GRAPHICS_VIEW_WINDOWS=1`), whatever the environment says.
+    fn upstream_sixteen(size: usize, coherent: usize) -> Uma {
+        Uma::reserve_layout(size, coherent, MAX_HEAP_WINDOWS, &[], SIXTEEN_WINDOW_SPARSE_WINDOWS, true).expect("16-window aperture")
+    }
+
+    /// `XCL_SPARSE_WINDOWS`: a number from 1 to 8, the layout's default otherwise (3 for every
+    /// layout here: upstream's 4 with 16 windows is opt-in); and with any of them the 16-window
+    /// layout's sparse, coherent and view windows still fit in its 16 windows.
+    #[test]
+    fn sparse_windows_setting_parses_clamps_and_fits_the_layout() {
+        for (v, n) in [(None, 3), (Some(""), 3), (Some("four"), 3), (Some("-1"), 3), (Some(" 3 "), 3), (Some(" 4 "), 4), (Some("0"), 1), (Some("8"), 8), (Some("99"), 8)] {
+            assert_eq!(sparse_windows_setting(v, MAX_HEAP_WINDOWS), n, "{v:?}");
+        }
+        for windows in [MAX_WINDOWS, 8] {
+            assert_eq!(sparse_windows_setting(None, windows), MAX_RUNTIME_SPARSE_WINDOWS);
+            assert_eq!(sparse_windows_setting(Some("5"), windows), 5);
+        }
+        for n in 1..=8 {
+            let max_coh = max_coherent_windows_for(MAX_HEAP_WINDOWS, n);
+            assert!(max_coh >= 1 && n + max_coh + VIEW_WINDOWS <= MAX_HEAP_WINDOWS, "{n} sparse: {max_coh} coherent");
+            for coh in 1..=max_coh {
+                let sparse = (MAX_HEAP_WINDOWS - coh).min(n);
+                assert!(sparse + coh + VIEW_WINDOWS <= MAX_HEAP_WINDOWS, "{n} sparse, {coh} coherent");
+            }
+        }
+        assert_eq!(max_coherent_windows_for(MAX_HEAP_WINDOWS, 3), 7);
+        assert_eq!(max_coherent_windows_for(MAX_HEAP_WINDOWS, 4), 6);
+        // a 5094 MB coherent plan still gets its 2 coherent windows (4 + 2 + 6 = 12 of 16)
+        assert_eq!(coherent_window_sizes_for(5094 << 20, 5094 << 20, MAX_HEAP_WINDOWS, SIXTEEN_WINDOW_SPARSE_WINDOWS).len(), 2);
+    }
+
+    /// The 16-window layout: windows 0..3 sparse, the coherent window 4, primary GPU views 5..10,
+    /// and write-watched trailing graphics view windows 11..15; the whole aperture stays reserved
+    /// and the sparse windows are one write-watched region.
+    #[test]
+    fn sixteen_windows_keep_four_sparse_windows() {
+        let u = upstream_sixteen(16 << 20, RUNTIME_COMMITTED_CAP);
+        let base = u.base();
+        assert!((0..4).all(|k| u.is_sparse_window(k)));
+        assert_eq!(u.committed_window(), Some(4));
+        assert_eq!((0..MAX_HEAP_WINDOWS).filter(|&k| u.is_view_window(k)).collect::<Vec<_>>(), (5..MAX_HEAP_WINDOWS).collect::<Vec<_>>());
+        assert_eq!(u.graphics_view_windows(), 5 + VIEW_WINDOWS..MAX_HEAP_WINDOWS);
+        for k in 5 + VIEW_WINDOWS..MAX_HEAP_WINDOWS {
+            assert!(!u.is_sparse_window(k) && !u.is_committed_window(k) && u.is_view_window(k), "window {k} is a trailing graphics view window");
+        }
+        assert_eq!(u.sparse_end(), base + 4 * WINDOW);
+        for k in 0..MAX_HEAP_WINDOWS {
+            assert!(!free_at(base + k * WINDOW) && !free_at(base + (k + 1) * WINDOW - 1), "window {k} is free: Windows may place memory there");
+        }
+        let g = u.view_reserve(VIEW_WINDOWS * WINDOW).expect("24 GiB in the view windows");
+        assert_eq!(g, base + 5 * WINDOW);
+        let c = u.alloc(0x2_0000, 0).unwrap() as usize;
+        assert_eq!(u.window_of(c), Some(4));
+        assert!(u.free(c));
+        assert_eq!(u.view_release(g), Some(VIEW_WINDOWS * WINDOW));
+        assert_eq!(u.watch_regions(), vec![(base, 4 * WINDOW), (base + 4 * WINDOW, 16 << 20)]);
+    }
+
+    /// A retail title reserves 3.39 GB of 64 KiB pages (0xd4920000 bytes, its BVH builder's
+    /// scratch) once windows 1..2 are taken. In the 16-window layout it goes into the 4th sparse
+    /// window, where the GPU sees it, never into the coherent or view windows; 6.09 GB more has
+    /// no room left and takes no other window. (With 3 sparse windows it found no room and became
+    /// plain write-watched memory, which shaders read as zeros.)
+    #[test]
+    fn a_bvh_scratch_reservation_lands_in_the_fourth_sparse_window() {
+        let u = upstream_sixteen(16 << 20, RUNTIME_COMMITTED_CAP);
+        let base = u.base();
+        let held = u.sparse_reserve(2 * WINDOW).expect("windows 1..2");
+        assert_eq!(u.window_of(held), Some(1));
+        let r = u.sparse_reserve(0xd492_0000).expect("3.39 GB in a sparse window");
+        assert_eq!((u.window_of(r), u.window_of(r + 0xd492_0000 - 1)), (Some(3), Some(3)));
+        assert!(u.is_sparse(r) && u.is_sparse(r + 0xd492_0000 - 1));
+        assert!(u.sparse_reserve(0x1_85c0_0000).is_none(), "6.09 GB has no room left and takes no other window");
+        assert!(r + 0xd492_0000 <= base + 4 * WINDOW, "not into the coherent window");
+        assert_eq!(u.sparse_release(r), Some(0xd492_0000));
+        assert_eq!(u.sparse_release(held), Some(2 * WINDOW));
+        assert_eq!(u.sparse_used(), 0);
+    }
+
+    /// GPU views go to the primary view windows, window-aligned: one of 24 GiB fills them, and its
+    /// release gives the range back whole. Overflow graphics reservations go to the trailing
+    /// write-watched view windows without contending with the 24 GiB GPU view; a 24 GiB CPU view
+    /// never takes them.
+    #[test]
+    fn view_windows_hold_gpu_views() {
+        let u = upstream_sixteen(16 << 20, RUNTIME_COMMITTED_CAP);
+        let first = (0..MAX_HEAP_WINDOWS).find(|&k| u.is_view_window(k)).expect("view windows");
+        assert_eq!((first..MAX_HEAP_WINDOWS).filter(|&k| u.is_view_window(k)).count(), MAX_HEAP_WINDOWS - first);
+        assert_eq!(u.graphics_view_windows(), first + VIEW_WINDOWS..MAX_HEAP_WINDOWS);
+        let g = u.view_reserve(VIEW_WINDOWS * WINDOW).expect("24 GiB in the primary GPU-view windows");
+        assert_eq!(g, u.base() + first * WINDOW);
+        assert!(u.view_reserve(GRAIN).is_none(), "the primary GPU-view windows are full");
+        for x in [0, 0x1234, 5 * WINDOW + 0x10_0000, VIEW_WINDOWS * WINDOW - 1] {
+            assert!(u.is_view(g + x) && u.is_title_address(g + x), "{x:#x}");
+            assert_eq!(u.window_of(g + x), Some(first + x / WINDOW));
+            assert!(!u.contains(g + x) && !u.is_sparse(g + x), "{x:#x}: the CPU cannot touch a GPU view");
+            assert_eq!(u.view_reservation(g + x), Some((g, VIEW_WINDOWS * WINDOW)));
+        }
+        // a CPU view of the same size (24 GiB) does not fit the sparse windows and never takes
+        // the trailing graphics-reservation view windows
+        assert!(u.sparse_reserve(VIEW_WINDOWS * WINDOW).is_none());
+        assert!(u.view_reserve_graphics(VIEW_WINDOWS * WINDOW, GRAIN).is_none());
+        assert!(u.sparse_alloc(2 * WINDOW, GRAIN).is_some_and(|(a, n)| a + n <= u.sparse_end()));
+        assert_eq!(u.view_release(g), Some(VIEW_WINDOWS * WINDOW));
+        assert_eq!(u.view_release(g), None);
+        assert!(!u.is_title_address(g) && u.is_view(g));
+        // smaller views start at a window each, and their room comes back merged
+        let a = u.view_reserve(GRAIN).unwrap();
+        let b = u.view_reserve(WINDOW + GRAIN).unwrap();
+        assert_eq!((a, b), (g, g + WINDOW));
+        assert_eq!(u.view_release(a), Some(GRAIN));
+        assert_eq!(u.view_release(b), Some(WINDOW + GRAIN));
+        assert_eq!(u.view_reserve(VIEW_WINDOWS * WINDOW), Some(g));
+        // no view windows below 16
+        let four = Uma::for_runtime(16 << 20).unwrap();
+        assert!(four.view_reserve(GRAIN).is_none() && four.view_reserve_graphics(GRAIN, GRAIN).is_none() && (0..MAX_WINDOWS).all(|k| !four.is_view_window(k)));
+    }
+
+    /// Trailing view windows in the 16-window layout hold CPU-accessible graphics reservations
+    /// (such as a retail title's 3-4 GiB BVH scratch + dynamic vertex reservation) with
+    /// `MEM_WRITE_WATCH` active, without fragmenting the 6 primary GPU-view windows.
+    #[test]
+    fn graphics_view_windows_cover_reservations_and_support_commit_and_write_watch() {
+        use windows_sys::Win32::System::Memory::GetWriteWatch;
+        const WRITE_WATCH_FLAG_RESET: u32 = 1;
+
+        // 2-coherent-window layout math: 4 sparse + 2 coherent + 6 primary view = 12 -> 4 trailing graphics views (windows 12..16 = 16 GiB).
+        let coh2 = coherent_window_sizes_for(MAX_SIZE + (1000 << 20), MAX_SIZE + (1000 << 20), MAX_HEAP_WINDOWS, SIXTEEN_WINDOW_SPARSE_WINDOWS).len();
+        assert_eq!(coh2, 2);
+        assert_eq!(SIXTEEN_WINDOW_SPARSE_WINDOWS + coh2 + VIEW_WINDOWS, 12);
+        assert_eq!(MAX_HEAP_WINDOWS - (SIXTEEN_WINDOW_SPARSE_WINDOWS + coh2 + VIEW_WINDOWS), 4);
+
+        // Keep commit tiny (16 MiB) in unit tests: 4 sparse (0..4) + 1 coherent (4) + 6 primary view (5..11) + 5 graphics view (11..16).
+        let u = upstream_sixteen(16 << 20, RUNTIME_COMMITTED_CAP);
+        assert_eq!(u.windows(), 1);
+        assert_eq!(u.graphics_view_windows(), 11..16);
+
+        // Even when a 3 GiB graphics reservation is taken first, a 24 GiB GPU view still fits whole.
+        let res_size = 3 << 30;
+        let r = u.view_reserve_graphics(res_size, 2 << 20).expect("3 GiB graphics reservation in trailing view windows");
+        assert_eq!(r % (2 << 20), 0);
+        assert_eq!(u.window_of(r), Some(11));
+        assert_eq!(u.window_of(r + res_size - 1), Some(11), "3 GiB fits in one trailing view window");
+        assert!(u.is_view(r) && u.is_title_address(r));
+        assert_eq!(u.view_reservation(r + 0x1234), Some((r, res_size)));
+
+        let gpu_view = u.view_reserve(VIEW_WINDOWS * WINDOW).expect("24 GiB GPU view still fits windows 5..11");
+        assert_eq!(u.window_of(gpu_view), Some(5));
+        assert_eq!(u.window_of(gpu_view + VIEW_WINDOWS * WINDOW - 1), Some(10));
+
+        // A 24 GiB CPU view is rejected so it never starves the trailing graphics view windows.
+        assert!(u.view_reserve_graphics(VIEW_WINDOWS * WINDOW, GRAIN).is_none());
+
+        // Commit a 64 KiB page inside the graphics-reservation view window, write to it, and verify
+        // GetWriteWatch observes the write (proving MEM_WRITE_WATCH is active on trailing view windows).
+        let page = unsafe { VirtualAlloc(r as *const std::ffi::c_void, GRAIN, MEM_COMMIT, PAGE_READWRITE) };
+        assert_eq!(page as usize, r, "commit inside graphics view window");
+        let mut addrs = [std::ptr::null_mut(); 16];
+        let mut count = addrs.len();
+        let mut gran = 0u32;
+        let reset = unsafe { GetWriteWatch(WRITE_WATCH_FLAG_RESET, r as *const std::ffi::c_void, GRAIN, addrs.as_mut_ptr(), &mut count, &mut gran) };
+        assert_eq!(reset, 0, "GetWriteWatch must succeed on trailing graphics view windows");
+        unsafe { std::ptr::write_volatile(r as *mut u32, 0xCAFE_BABE) };
+        count = addrs.len();
+        let got = unsafe { GetWriteWatch(WRITE_WATCH_FLAG_RESET, r as *const std::ffi::c_void, GRAIN, addrs.as_mut_ptr(), &mut count, &mut gran) };
+        assert_eq!(got, 0);
+        assert!(count >= 1 && addrs[..count].iter().any(|&p| p as usize == r), "CPU write must be tracked by write-watch");
+        assert_ne!(unsafe { VirtualFree(r as *mut std::ffi::c_void, GRAIN, windows_sys::Win32::System::Memory::MEM_DECOMMIT) }, 0);
+
+        assert_eq!(u.view_release(r), Some(res_size));
+        assert_eq!(u.view_release(gpu_view), Some(VIEW_WINDOWS * WINDOW));
+        assert!(!u.is_title_address(r));
+    }
+
+    /// Without `XCL_GRAPHICS_VIEW_WINDOWS` the 16-window layout is as before (6 view windows, the
+    /// slots after them reserved and empty, no graphics view windows). With it and a heap's own
+    /// window (`XCL_COHERENT_HEAP_WINDOWS`), the heap keeps the slot after the view windows and the
+    /// graphics view windows take the slots after it; neither kind of reservation crosses the heap.
+    #[test]
+    fn graphics_view_windows_are_opt_in_and_follow_the_heaps_own_windows() {
+        let off = Uma::reserve_layout(16 << 20, RUNTIME_COMMITTED_CAP, MAX_HEAP_WINDOWS, &[], MAX_RUNTIME_SPARSE_WINDOWS, false).expect("16-window aperture");
+        assert_eq!(off.committed_window(), Some(3));
+        assert_eq!((0..MAX_HEAP_WINDOWS).filter(|&k| off.is_view_window(k)).collect::<Vec<_>>(), (4..4 + VIEW_WINDOWS).collect::<Vec<_>>());
+        assert!(off.graphics_view_windows().is_empty());
+        assert!(off.view_reserve_graphics(GRAIN, GRAIN).is_none());
+        for k in 0..MAX_HEAP_WINDOWS {
+            assert!(!free_at(off.base() + k * WINDOW) && !free_at(off.base() + (k + 1) * WINDOW - 1), "window {k} is free");
+        }
+        drop(off);
+
+        let heap = 258 << 20;
+        let u = Uma::reserve_layout(16 << 20, RUNTIME_COMMITTED_CAP, MAX_HEAP_WINDOWS, &[heap], MAX_RUNTIME_SPARSE_WINDOWS, true).expect("16-window aperture");
+        let first = 4 + VIEW_WINDOWS;
+        assert!(u.is_committed_window(first) && !u.is_view_window(first), "the heap's own window after the view windows");
+        assert_eq!(u.graphics_view_windows(), first + 1..MAX_HEAP_WINDOWS);
+        let g = u.view_reserve(VIEW_WINDOWS * WINDOW).expect("24 GiB in the primary GPU-view windows");
+        assert_eq!((u.window_of(g), u.window_of(g + VIEW_WINDOWS * WINDOW - 1)), (Some(4), Some(first - 1)));
+        let r = u.view_reserve_graphics(3 << 30, 2 << 20).expect("a graphics reservation after the heap's window");
+        assert_eq!(u.window_of(r), Some(first + 1));
+        assert!(u.view_reserve_graphics(5 * WINDOW, GRAIN).is_none(), "5 graphics view windows (20 GiB), 3 GiB of them taken");
+        assert_eq!(u.view_release(r), Some(3 << 30));
+        assert_eq!(u.view_release(g), Some(VIEW_WINDOWS * WINDOW));
+    }
+
+    #[test]
+    fn expanded_heap_window_shaders_translate_and_validate() {
+        use crate::gpu::dxil::kernel::{translate, KernelOptions};
+        use crate::gpu::rdna2::encode;
+        use crate::gpu::recomp::{self, Options, HEAP_WINDOWS};
+        let mut code = Vec::new();
+        code.extend(encode("S_LOAD_DWORD", "ENC_SMEM", &[("SDATA", 4), ("SBASE", 0), ("OFFSET", 0), ("SOFFSET", 125)], None).unwrap());
+        code.extend(encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap());
+        for w in [8u32, MAX_HEAP_WINDOWS as u32] {
+            // HLSL path accepts 8/16 with heap_windows, rejects without.
+            assert!(recomp::translate(&code, &Options { mem_windows: w, heap_windows: false, ..Default::default() }).is_err());
+            let t = recomp::translate(&code, &Options { mem_windows: w, heap_windows: true, ..Default::default() }).unwrap();
+            assert!(t.hlsl.contains(&format!("xcl_w >= {w}u")), "HLSL must range-check against {w} windows");
+            assert!(!t.hlsl.contains("mem4"), "root signature ABI stays at 4 root UAVs");
+            // Direct DXIL path validates cleanly with 8/16 | HEAP_WINDOWS.
+            translate(&code, KernelOptions { wave64: true, split: false, mem_windows: w | HEAP_WINDOWS, sampler_base: 0 }).unwrap();
+        }
+    }
+
+    #[test]
+    fn expanded_runtime_layout_splits_large_coherent_heaps_across_multiple_windows() {
+        // Legacy 4-window layout stays capped at 1 coherent window (4095 MiB).
+        assert_eq!(coherent_window_sizes(6 << 30, 6 << 30, MAX_WINDOWS), vec![MAX_SIZE]);
+        // 8- and 16-window layouts split >4 GiB coherent heaps across up to 5 / 7 committed windows
+        // with exact remainder sizing while keeping sparse windows capped at 3 (12 GiB) and, with
+        // 16, the 6 view windows free.
+        let want = MAX_SIZE + (512 << 20);
+        for w in [8usize, MAX_HEAP_WINDOWS] {
+            assert_eq!(coherent_window_sizes(want, want, w), vec![MAX_SIZE, 512 << 20]);
+            assert_eq!(coherent_window_sizes(5 * MAX_SIZE, 5 * MAX_SIZE, w).len(), 5);
+        }
+        assert_eq!(coherent_window_sizes(20 << 30, 20 << 30, 8).len(), 5);
+        assert_eq!(coherent_window_sizes(20 << 30, 20 << 30, MAX_HEAP_WINDOWS).len(), 6);
+        // a coherent need past 7 windows (as a `coherent_file` may keep) stops at 7: windows
+        // 10..15 stay the views'
+        assert_eq!(coherent_window_sizes(40 << 30, 40 << 30, MAX_HEAP_WINDOWS), vec![MAX_SIZE; 7]);
+        assert_eq!(max_coherent_windows(MAX_WINDOWS), 1);
+        assert_eq!(max_coherent_windows(8), 5);
+        assert_eq!(max_coherent_windows(MAX_HEAP_WINDOWS), MAX_HEAP_WINDOWS - MAX_RUNTIME_SPARSE_WINDOWS - VIEW_WINDOWS);
+        assert_eq!(max_coherent_bytes(MAX_HEAP_WINDOWS), 7 * MAX_SIZE);
+        // Multi-window Uma::alloc seamlessly spills into the 2nd committed window.
+        let u = Uma::with_windows(2, 8 << 20).unwrap();
+        let a = u.alloc(6 << 20, GRAIN).unwrap() as usize;
+        let b = u.alloc(6 << 20, GRAIN).unwrap() as usize;
+        assert_eq!(u.window_of(a), Some(0));
+        assert_eq!(u.window_of(b), Some(1));
+        assert!(u.free(a) && u.free(b));
+    }
+
+    /// The coherent window's size is kept per `XCL_COHERENT_HEAPS` setting: the 4582 MB a run
+    /// with every GPU heap in the window stored in `uma_coherent.txt` does not size the window of
+    /// a run that sends them to the sparse windows, which has a file of its own. The file of every
+    /// heap stays one number, the only text builds before this one read in the same data folder.
+    #[test]
+    fn the_stored_coherent_need_is_the_one_of_the_heaps_setting() {
+        let x = |route| coherent_file_name(route, false);
+        assert_eq!(x(ALL_HEAPS), "uma_coherent.txt", "the file builds before read and write");
+        assert_eq!(x("sparse:16"), "uma_coherent_sparse_16.txt", "no ':' in a Windows file name");
+        assert_eq!(x("sparse"), "uma_coherent_sparse.txt");
+        assert_eq!(x("off"), "uma_coherent_off.txt");
+        // the Series S profile's own files, beside the Series X ones
+        assert_eq!(coherent_file_name(ALL_HEAPS, true), "uma_coherent_lockhart.txt");
+        assert_eq!(coherent_file_name("sparse:16", true), "uma_coherent_sparse_16_lockhart.txt");
+        let names: Vec<String> = [false, true].iter().flat_map(|&s| [ALL_HEAPS, "off", "sparse", "sparse:16", "sparse:64"].map(|r| coherent_file_name(r, s))).collect();
+        assert!(names.iter().enumerate().all(|(i, n)| !names[..i].contains(n)), "one file per setting and console: {names:?}");
+        // what is written is what builds before wrote (`bytes.to_string()`) and parse
+        // (`s.trim().parse::<usize>()`)
+        let stored = (4582usize << 20).to_string();
+        assert_eq!(stored.trim().parse::<usize>(), Ok(4582 << 20));
+        assert_eq!(stored_need(&stored), 4582 << 20);
+        assert_eq!(stored_need(&format!("{stored}\r\n")), 4582 << 20);
+        assert_eq!(stored_need(""), 0);
+        // a text that is no number reads as none, as builds before read it: it is written over
+        // with a number at the run's first GPU heap
+        assert_eq!(stored_need("4804575232 all\n105000000 sparse:16\n"), 0);
+    }
+
+    /// A run lowers the stored coherent size only with a setting that sends GPU heaps to the
+    /// sparse windows, and by half at most: with every heap in the window, a run that stayed in
+    /// the menu (1 GB asked of a full run's 4582 MB) leaves it as it is.
+    #[test]
+    fn only_the_sparse_heaps_settings_lower_the_stored_coherent_need() {
+        let full = 4582usize << 20;
+        assert_eq!(settled_need(ALL_HEAPS, full, 1 << 30, None), None, "the next run that loads a level needs all of it");
+        assert_eq!(settled_need(ALL_HEAPS, full, 0, None), None);
+        assert_eq!(settled_need("off", full, 0, None), None);
+        assert_eq!(settled_need("sparse:16", full, 105 << 20, None), Some(full / 2), "half at most per run");
+        assert_eq!(settled_need("sparse:16", full / 2, 105 << 20, None), Some(full / 4));
+        assert_eq!(settled_need("sparse:16", 200 << 20, 105 << 20, None), Some(105 << 20));
+        assert_eq!(settled_need("sparse", 64 << 20, 0, None), Some(32 << 20));
+        assert_eq!(settled_need("sparse:16", 105 << 20, 105 << 20, None), None, "nothing to lower");
+        assert_eq!(settled_need("sparse:16", 105 << 20, 200 << 20, None), None, "growing is note_coherent_need's");
+    }
+
+    /// With every heap in the window, a long run (`SETTLED_ALL`) lowers the stored size only when
+    /// it asked for as much in all as is stored and had less alive at once: by half at most, and
+    /// never under its largest heap.
+    /// A freed block below the highest one in its window is a hole; free room above it, or in a
+    /// window with nothing handed out, is not.
+    #[test]
+    fn holes_are_the_free_room_below_each_windows_highest_block() {
+        let m = |v: &[(usize, usize)]| v.iter().copied().collect::<BTreeMap<usize, usize>>();
+        let gb = 1usize << 30;
+        // A (1 GB) at 0 freed, B (1 GB) at 1 GB, C (1.5 GB) at 2 GB: the 1 GB A left is a hole
+        let used = m(&[(gb, gb), (2 * gb, 3 * gb / 2)]);
+        let free = m(&[(0, gb), (7 * gb / 2, gb / 2), (WINDOW, gb)]);
+        assert_eq!(holes(&used, &free), gb);
+        // a window with nothing handed out has no holes; nor does one with nothing free below
+        assert_eq!(holes(&m(&[]), &free), 0);
+        assert_eq!(holes(&m(&[(0, gb)]), &m(&[(gb, 3 * gb)])), 0);
+        // each window has its own highest block
+        let used = m(&[(gb, gb), (WINDOW + gb, gb)]);
+        let free = m(&[(0, gb), (2 * gb, gb), (WINDOW, gb / 2), (WINDOW + 2 * gb, gb)]);
+        assert_eq!(holes(&used, &free), gb + gb / 2);
+    }
+
+    #[test]
+    fn a_long_run_that_freed_heaps_lowers_the_stored_need_of_every_heap() {
+        let full = 4582usize << 20;
+        // a run that stayed in the menu asked for less than is stored: it stays
+        assert_eq!(settled_need(ALL_HEAPS, full, 1 << 30, Some((1 << 30, 512 << 20))), None);
+        // a run that made and freed heaps: as much asked as stored, 2 GB alive at most
+        assert_eq!(settled_need(ALL_HEAPS, full, 2 << 30, Some((full, 512 << 20))), Some(full / 2), "half at most per run");
+        assert_eq!(settled_need(ALL_HEAPS, full / 2, 2 << 30, Some((full * 3, 512 << 20))), Some(2 << 30), "down to what was alive at once");
+        // never under the largest heap
+        assert_eq!(settled_need(ALL_HEAPS, 3 << 30, 1 << 30, Some((6 << 30, 2560 << 20))), Some(2560 << 20));
+        assert_eq!(settled_need(ALL_HEAPS, 3 << 30, 1 << 30, Some((6 << 30, 3 << 30))), None, "a heap as large as the size stored: it stays");
+        // nothing to lower, and the other settings as at `SETTLED`
+        assert_eq!(settled_need(ALL_HEAPS, full, full, Some((full * 2, 512 << 20))), None);
+        assert_eq!(settled_need("off", full, 0, Some((full, 0))), None);
+        assert_eq!(settled_need("sparse:16", full, 105 << 20, Some((0, 0))), Some(full / 2));
+    }
+}
+
+#[cfg(test)]
+mod auto_cap_tests {
+    use super::*;
+
+    #[test]
+    fn low_ram_machines_get_an_eighth_of_their_ram() {
+        assert_eq!(auto_coherent_cap(Some(16 << 30)), Some(2 << 30));
+        assert_eq!(auto_coherent_cap(Some(6 << 30)), Some(1 << 30));
+        assert_eq!(auto_coherent_cap(Some(32 << 30)), None);
+        assert_eq!(auto_coherent_cap(None), None);
+    }
+}
+
+#[cfg(test)]
+mod own_window_tests {
+    use super::*;
+
+    #[test]
+    fn own_windows_switch_values() {
+        assert_eq!(parse_own_windows(None), OwnWindows::Off);
+        assert_eq!(parse_own_windows(Some("0")), OwnWindows::Off);
+        assert_eq!(parse_own_windows(Some(" off ")), OwnWindows::Off);
+        assert_eq!(parse_own_windows(Some("1")), OwnWindows::Learned);
+        assert_eq!(parse_own_windows(Some("AUTO")), OwnWindows::Learned);
+        assert_eq!(parse_own_windows(Some("1277, 1162,258")), OwnWindows::Sizes(vec![1277 << 20, 1162 << 20, 258 << 20]));
+        assert_eq!(parse_own_windows(Some("1277,x")), OwnWindows::Off);
+        assert_eq!(parse_own_windows(Some("0,5")), OwnWindows::Off);
+    }
+
+    #[test]
+    fn own_windows_round_up_and_stay_within_the_cap() {
+        assert_eq!(round_own_window(1), 16 << 20);
+        assert_eq!(round_own_window(258 << 20), 272 << 20);
+        assert_eq!(round_own_window(256 << 20), 256 << 20);
+        assert_eq!(round_own_window(usize::MAX / 2), MAX_SIZE);
+        let heaps = [1277 << 20, 1162 << 20, 258 << 20];
+        assert_eq!(plan_own_windows(&heaps, 4096 << 20), vec![1280 << 20, 1168 << 20, 272 << 20]);
+        // one that would pass the cap is left out, a smaller one after it still taken
+        assert_eq!(plan_own_windows(&heaps, 1600 << 20), vec![1280 << 20, 272 << 20]);
+        assert_eq!(plan_own_windows(&heaps, 0), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn own_window_sizes_stored_grow_place_by_place() {
+        assert_eq!(stored_own("1339031552 1218445312\n270532608"), vec![1339031552, 1218445312, 270532608]);
+        assert_eq!(stored_own("garbage, 5,0"), vec![5]);
+        assert_eq!(merge_own(&[], &[258, 1162]), Some(vec![1162, 258]));
+        assert_eq!(merge_own(&[1277, 1162, 258], &[1162, 258]), None);
+        assert_eq!(merge_own(&[1277, 1162, 258], &[1300]), Some(vec![1300, 1162, 258]));
+        assert_eq!(merge_own(&[1277], &[1277, 100]), Some(vec![1277, 100]));
+    }
+
+    #[test]
+    fn own_windows_are_made_for_heaps_of_their_size() {
+        let w = round_own_window(258 << 20);
+        assert!(made_for_heap(w, 258 << 20) && made_for_heap(w, 257 << 20) && made_for_heap(w, w));
+        assert!(!made_for_heap(w, 256 << 20) && !made_for_heap(w, 150 << 20) && !made_for_heap(w, w + 1));
+        assert!(made_for_heap(round_own_window(1162 << 20), 1162 << 20) && !made_for_heap(round_own_window(1277 << 20), 1162 << 20));
+        assert!(made_for_heap(16 << 20, 10 << 20) && !made_for_heap(16 << 20, 4 << 20));
+    }
+
+    #[test]
+    fn own_window_slots_follow_the_layout() {
+        assert_eq!(own_window_slots(MAX_WINDOWS, 1), 0);
+        assert_eq!(own_window_slots(8, 1), 4);
+        assert_eq!(own_window_slots(MAX_HEAP_WINDOWS, 1), 6);
+        assert_eq!(own_window_slots(MAX_HEAP_WINDOWS, 7), 0);
+    }
+
+    /// Heaps' own windows take the slots after the view windows; XCL's allocations never go there,
+    /// a heap goes to the window that fits it best, and the coherent window's room, holes and size
+    /// stored are as without them.
+    #[test]
+    fn own_windows_hold_only_the_heaps() {
+        let heaps = [48 << 20, 16 << 20];
+        let u = Uma::for_runtime_windows_with_heaps(16 << 20, RUNTIME_COMMITTED_CAP, MAX_HEAP_WINDOWS, &heaps).expect("16-window aperture with own windows");
+        let coh = u.committed_window().unwrap();
+        let views = (0..MAX_HEAP_WINDOWS).filter(|&k| u.is_view_window(k)).count();
+        assert_eq!(views, VIEW_WINDOWS);
+        let first = coh + 1 + VIEW_WINDOWS;
+        assert_eq!(u.own_windows(), vec![(first, u.base() + first * WINDOW, 48 << 20), (first + 1, u.base() + (first + 1) * WINDOW, 16 << 20)]);
+        assert!(u.is_committed_window(first) && u.is_own_window(first) && !u.is_own_window(coh));
+        assert_eq!(u.shader_windows(), MAX_HEAP_WINDOWS);
+        assert!(u.watch_regions().contains(&(u.base() + first * WINDOW, 48 << 20)));
+        let room = u.coherent_room();
+        assert_eq!(room, u.size() - u.used() - (64 << 20));
+        assert_eq!(u.coherent_size(), u.size() - (64 << 20));
+        // XCL's own allocations stay in the coherent window
+        let a = u.alloc(4 << 20, GRAIN).unwrap() as usize;
+        assert_eq!(u.window_of(a), Some(coh));
+        assert!(u.alloc(RUNTIME_COMMITTED_CAP, GRAIN).is_none(), "no room for it but in the own windows, which alloc never takes");
+        let holes = u.holes();
+        // the small heap takes the small window, the large one the large window
+        // (a heap under half of every window, or more than the 16 MiB rounding below each, is not
+        // one they were made for)
+        assert!(u.alloc_own_window(4 << 20, GRAIN, true).is_none());
+        assert!(u.alloc_own_window(30 << 20, GRAIN, true).is_none());
+        let small = u.alloc_own_window(10 << 20, 2 << 20, true).unwrap() as usize;
+        assert_eq!(u.window_of(small), Some(first + 1));
+        let large = u.alloc_own_window(40 << 20, 2 << 20, true).unwrap() as usize;
+        assert_eq!(u.window_of(large), Some(first));
+        assert!(u.alloc_own_window(40 << 20, GRAIN, false).is_none());
+        assert_eq!(u.coherent_room(), room - (4 << 20));
+        // (a hole left below a heap in its own window is not the coherent window's)
+        let below = u.alloc_own_window(7 << 20, GRAIN, false).unwrap() as usize;
+        assert_eq!(u.window_of(below), Some(first));
+        assert!(u.free(large));
+        assert_eq!(u.holes(), holes);
+        assert!(u.free(small) && u.free(below) && u.free(a));
+        assert_eq!(u.coherent_room(), room);
+        // one the GPU could not open is dropped alone: nothing more of it is handed out, the
+        // write-watch looks leave it out, and the coherent window and the other own window stay
+        let size = u.size();
+        let held = u.alloc_own_window(10 << 20, GRAIN, true).unwrap() as usize;
+        assert!(!u.drop_own_window(first + 1), "a block is held there");
+        assert!(u.free(held));
+        assert!(!u.drop_own_window(coh), "not an own window");
+        assert!(u.drop_own_window(first + 1) && u.is_dropped_window(first + 1) && !u.drop_own_window(first + 1));
+        assert_eq!(u.own_windows(), vec![(first, u.base() + first * WINDOW, 48 << 20)]);
+        assert!(!u.watch_regions().contains(&(u.base() + (first + 1) * WINDOW, 16 << 20)));
+        assert!(u.watch_regions().contains(&(u.base() + first * WINDOW, 48 << 20)));
+        assert_eq!(u.size(), size - (16 << 20));
+        assert_eq!((u.coherent_room(), u.coherent_size()), (room, size - (64 << 20)));
+        assert!(u.alloc_in(first + 1, GRAIN, 0).is_none());
+        let other = u.alloc_own_window(10 << 20, GRAIN, false).unwrap() as usize;
+        assert_eq!(u.window_of(other), Some(first));
+        assert!(u.free(other));
+        // none asked for: the layout as before
+        let plain = Uma::for_runtime_windows(16 << 20, RUNTIME_COMMITTED_CAP, MAX_HEAP_WINDOWS).unwrap();
+        assert!(plain.own_windows().is_empty() && plain.alloc_own_window(GRAIN, GRAIN, false).is_none());
+        assert_eq!(plain.coherent_room(), plain.size() - plain.used());
+        assert_eq!(plain.coherent_size(), plain.size());
+    }
+}

@@ -1,0 +1,633 @@
+//! `XCL_NETWORK=0`: the title runs as on a console without a network. Its WinHTTP requests and
+//! its sockets fail as they do there (name not resolved / network unreachable); nothing is
+//! answered in a server's place. Loopback connections stay (titles make socket pairs), and so
+//! do lookups of the local names (none, this machine's, localhost). Only
+//! the title's own imports are concerned (the game's exe and DLLs); off by default.
+//!
+//! For titles under bring-up: a crash reporter otherwise uploads a memory dump of the process
+//! on every crash.
+//!
+//! The title's imports are not the only way out: a retail game's crash reporter reached the
+//! system's WinHTTP another way and uploaded a 21.5 MB minidump with `XCL_NETWORK=0` (#305).
+//! So the same refusals are also hooked into the system's own winhttp / wininet / ws2_32
+//! (`install_system_hooks`): whatever finds those functions – an import, GetProcAddress, a DLL
+//! of the title's – gets no network. What goes through (loopback, local names) calls the
+//! original through the hook's trampoline.
+
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use windows_sys::Win32::Foundation::SetLastError;
+
+pub const NETOFF: &str = "xcl-netoff.dll";
+
+const ERROR_WINHTTP_NAME_NOT_RESOLVED: u32 = 12007;
+const WSAENETUNREACH: i32 = 10051;
+const WSAHOST_NOT_FOUND: i32 = 11001;
+
+#[link(name = "ws2_32", kind = "raw-dylib")]
+extern "system" {
+    #[link_name = "bind"]
+    fn real_bind(s: usize, name: *const u8, len: i32) -> i32;
+    #[link_name = "connect"]
+    fn real_connect(s: usize, name: *const u8, len: i32) -> i32;
+    #[link_name = "sendto"]
+    fn real_sendto(s: usize, buf: *const u8, len: i32, flags: i32, to: *const u8, tolen: i32) -> i32;
+    #[link_name = "WSASendMsg"]
+    fn real_wsa_send_msg(s: usize, msg: *const c_void, flags: u32, sent: *mut u32, ov: *mut c_void, cb: *const c_void) -> i32;
+    fn WSASetLastError(e: i32);
+    #[link_name = "getaddrinfo"]
+    fn real_getaddrinfo(node: *const u8, service: *const u8, hints: *const c_void, out: *mut *mut c_void) -> i32;
+    #[link_name = "GetAddrInfoW"]
+    fn real_getaddrinfo_w(node: *const u16, service: *const u16, hints: *const c_void, out: *mut *mut c_void) -> i32;
+    #[link_name = "GetAddrInfoExW"]
+    #[allow(clippy::too_many_arguments)]
+    fn real_getaddrinfo_ex(n: *const u16, s: *const u16, ns: u32, id: *const c_void, hints: *const c_void, out: *mut *mut c_void, t: *const c_void, ov: *mut c_void, cb: *const c_void, h: *mut c_void) -> i32;
+    #[link_name = "gethostname"]
+    fn real_gethostname(name: *mut u8, len: i32) -> i32;
+}
+
+/// A name that resolves without a network: none (the local addresses), this machine's own
+/// name, localhost – a console without a network still answers these (a retail game asks for
+/// its own name and none at start).
+fn local_name(name: &str) -> bool {
+    if name.is_empty() || name.eq_ignore_ascii_case("localhost") || name.starts_with("127.") || name == "::1" {
+        return true;
+    }
+    let mut buf = [0u8; 256];
+    let own = unsafe { real_gethostname(buf.as_mut_ptr(), buf.len() as i32) } == 0;
+    own && {
+        let n = buf.iter().position(|&b| b == 0).unwrap_or(0);
+        std::str::from_utf8(&buf[..n]).is_ok_and(|h| h.eq_ignore_ascii_case(name))
+    }
+}
+
+pub fn enabled() -> bool {
+    std::env::var("XCL_NETWORK").is_ok_and(|v| v.trim() == "0")
+}
+
+/// (name, address, ws2_32 ordinal – 0: imported by name only)
+fn table() -> Vec<(&'static str, usize, u16)> {
+    vec![
+        ("WinHttpSendRequest", send_request as *const () as usize, 0),
+        ("bind", bind as *const () as usize, 2),
+        ("connect", connect as *const () as usize, 4),
+        ("sendto", sendto as *const () as usize, 20),
+        ("gethostbyname", gethostbyname as *const () as usize, 52),
+        ("WSAConnect", wsa_connect as *const () as usize, 0),
+        ("WSASendTo", wsa_send_to as *const () as usize, 0),
+        ("getaddrinfo", getaddrinfo as *const () as usize, 0),
+        ("GetAddrInfoW", getaddrinfo_w as *const () as usize, 0),
+        ("GetAddrInfoExW", getaddrinfo_ex as *const () as usize, 0),
+    ]
+}
+
+pub fn exports() -> Vec<(&'static str, usize)> {
+    table().into_iter().map(|(n, a, _)| (n, a)).collect()
+}
+
+pub fn ordinals() -> Vec<(u16, &'static str)> {
+    table().into_iter().filter(|t| t.2 != 0).map(|(n, _, o)| (o, n)).collect()
+}
+
+fn note(what: &str) {
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+        crate::xlog_info!("XCL_NETWORK=0: {what} fails (no network)");
+    }
+}
+
+fn note_bind(to: &str) {
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+        crate::xlog_info!("XCL_NETWORK=0: a bind to a network address is bound to {to} instead (no network)");
+    }
+}
+
+/// 127.0.0.0/8 or ::1 (sockaddr_in / sockaddr_in6), or 127.0.0.0/8 as an IPv4-mapped address
+/// (::ffff:127.x.x.x – how a socket for both IPv6 and IPv4 names an IPv4 host)
+unsafe fn loopback(name: *const u8, len: i32) -> bool {
+    if name.is_null() || len < 8 {
+        return false;
+    }
+    match (name as *const u16).read_unaligned() {
+        2 => *name.add(4) == 127,
+        23 if len >= 24 => {
+            let a = std::slice::from_raw_parts(name.add(8), 16);
+            (a[..15].iter().all(|&b| b == 0) && a[15] == 1) || (a[..10].iter().all(|&b| b == 0) && a[10..12] == [0xff, 0xff] && a[12] == 127)
+        }
+        _ => false,
+    }
+}
+
+unsafe fn unreachable_net(what: &str) -> i32 {
+    note(what);
+    WSASetLastError(WSAENETUNREACH);
+    -1
+}
+
+/// the originals of the system functions hooked (`install_system_hooks`; 0: not hooked – the
+/// linked import is the original)
+static O_BIND: AtomicUsize = AtomicUsize::new(0);
+static O_CONNECT: AtomicUsize = AtomicUsize::new(0);
+static O_SENDTO: AtomicUsize = AtomicUsize::new(0);
+static O_WSA_SEND_MSG: AtomicUsize = AtomicUsize::new(0);
+static O_GETADDRINFO: AtomicUsize = AtomicUsize::new(0);
+static O_GETADDRINFO_W: AtomicUsize = AtomicUsize::new(0);
+static O_GETADDRINFO_EX: AtomicUsize = AtomicUsize::new(0);
+/// trampolines of hooks whose original is never called
+static O_UNUSED: [AtomicUsize; 16] = [const { AtomicUsize::new(0) }; 16];
+
+unsafe fn orig_bind(s: usize, name: *const u8, len: i32) -> i32 {
+    match O_BIND.load(Ordering::Acquire) {
+        0 => real_bind(s, name, len),
+        f => std::mem::transmute::<usize, unsafe extern "system" fn(usize, *const u8, i32) -> i32>(f)(s, name, len),
+    }
+}
+
+unsafe fn orig_connect(s: usize, name: *const u8, len: i32) -> i32 {
+    match O_CONNECT.load(Ordering::Acquire) {
+        0 => real_connect(s, name, len),
+        f => std::mem::transmute::<usize, unsafe extern "system" fn(usize, *const u8, i32) -> i32>(f)(s, name, len),
+    }
+}
+
+unsafe fn orig_sendto(s: usize, buf: *const u8, len: i32, flags: i32, to: *const u8, tolen: i32) -> i32 {
+    match O_SENDTO.load(Ordering::Acquire) {
+        0 => real_sendto(s, buf, len, flags, to, tolen),
+        f => std::mem::transmute::<usize, unsafe extern "system" fn(usize, *const u8, i32, i32, *const u8, i32) -> i32>(f)(s, buf, len, flags, to, tolen),
+    }
+}
+
+unsafe fn orig_wsa_send_msg(s: usize, msg: *const c_void, flags: u32, sent: *mut u32, ov: *mut c_void, cb: *const c_void) -> i32 {
+    match O_WSA_SEND_MSG.load(Ordering::Acquire) {
+        0 => real_wsa_send_msg(s, msg, flags, sent, ov, cb),
+        f => std::mem::transmute::<usize, unsafe extern "system" fn(usize, *const c_void, u32, *mut u32, *mut c_void, *const c_void) -> i32>(f)(s, msg, flags, sent, ov, cb),
+    }
+}
+
+unsafe fn orig_getaddrinfo(node: *const u8, service: *const u8, hints: *const c_void, out: *mut *mut c_void) -> i32 {
+    match O_GETADDRINFO.load(Ordering::Acquire) {
+        0 => real_getaddrinfo(node, service, hints, out),
+        f => std::mem::transmute::<usize, unsafe extern "system" fn(*const u8, *const u8, *const c_void, *mut *mut c_void) -> i32>(f)(node, service, hints, out),
+    }
+}
+
+unsafe fn orig_getaddrinfo_w(node: *const u16, service: *const u16, hints: *const c_void, out: *mut *mut c_void) -> i32 {
+    match O_GETADDRINFO_W.load(Ordering::Acquire) {
+        0 => real_getaddrinfo_w(node, service, hints, out),
+        f => std::mem::transmute::<usize, unsafe extern "system" fn(*const u16, *const u16, *const c_void, *mut *mut c_void) -> i32>(f)(node, service, hints, out),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn orig_getaddrinfo_ex(n: *const u16, s: *const u16, ns: u32, id: *const c_void, hints: *const c_void, out: *mut *mut c_void, t: *const c_void, ov: *mut c_void, cb: *const c_void, h: *mut c_void) -> i32 {
+    match O_GETADDRINFO_EX.load(Ordering::Acquire) {
+        0 => real_getaddrinfo_ex(n, s, ns, id, hints, out, t, ov, cb, h),
+        f => std::mem::transmute::<usize, unsafe extern "system" fn(*const u16, *const u16, u32, *const c_void, *const c_void, *mut *mut c_void, *const c_void, *mut c_void, *const c_void, *mut c_void) -> i32>(f)(n, s, ns, id, hints, out, t, ov, cb, h),
+    }
+}
+
+/// `XCL_NETWORK=0` for the whole process: the system's own network functions refuse as the
+/// title's imports do (see the module's comment). Call once, before the title runs.
+pub fn install_system_hooks() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| unsafe {
+        let mut unused = O_UNUSED.iter();
+        let mut spare = || unused.next().expect("enough spare trampolines");
+        let hooks: [(&str, &str, usize, &AtomicUsize); 20] = [
+            ("winhttp.dll", "WinHttpSendRequest", send_request as usize, spare()),
+            ("winhttp.dll", "WinHttpConnect", null_handle_winhttp as usize, spare()),
+            ("wininet.dll", "InternetConnectA", null_handle_inet8 as usize, spare()),
+            ("wininet.dll", "InternetConnectW", null_handle_inet8 as usize, spare()),
+            ("wininet.dll", "InternetOpenUrlA", null_handle_inet6 as usize, spare()),
+            ("wininet.dll", "InternetOpenUrlW", null_handle_inet6 as usize, spare()),
+            ("wininet.dll", "HttpSendRequestA", false_inet5 as usize, spare()),
+            ("wininet.dll", "HttpSendRequestW", false_inet5 as usize, spare()),
+            ("wininet.dll", "HttpSendRequestExA", false_inet5 as usize, spare()),
+            ("wininet.dll", "HttpSendRequestExW", false_inet5 as usize, spare()),
+            ("ws2_32.dll", "bind", bind as usize, &O_BIND),
+            ("ws2_32.dll", "connect", connect as usize, &O_CONNECT),
+            ("ws2_32.dll", "WSAConnect", wsa_connect as usize, spare()),
+            ("ws2_32.dll", "sendto", sendto as usize, &O_SENDTO),
+            ("ws2_32.dll", "WSASendTo", wsa_send_to as usize, spare()),
+            ("ws2_32.dll", "WSASendMsg", wsa_send_msg as usize, &O_WSA_SEND_MSG),
+            ("ws2_32.dll", "gethostbyname", gethostbyname as usize, spare()),
+            ("ws2_32.dll", "getaddrinfo", getaddrinfo as usize, &O_GETADDRINFO),
+            ("ws2_32.dll", "GetAddrInfoW", getaddrinfo_w as usize, &O_GETADDRINFO_W),
+            ("ws2_32.dll", "GetAddrInfoExW", getaddrinfo_ex as usize, &O_GETADDRINFO_EX),
+        ];
+        let mut failed = Vec::new();
+        for (dll, name, detour, orig) in hooks {
+            if let Err(e) = crate::hooks::hook(dll, name, detour, orig) {
+                failed.push(e);
+            }
+        }
+        if failed.is_empty() {
+            crate::xlog_info!("XCL_NETWORK=0: the system's WinHTTP, WinINet and Winsock refuse the network for the whole process (loopback and local names excepted)");
+        } else {
+            crate::xlog_warn!("XCL_NETWORK=0: not every system network function could be hooked – {}", failed.join("; "));
+        }
+    });
+}
+
+unsafe extern "system" fn null_handle_winhttp(_session: *mut c_void, _server: *const u16, _port: u16, _reserved: u32) -> *mut c_void {
+    note("WinHttpConnect");
+    SetLastError(ERROR_WINHTTP_NAME_NOT_RESOLVED);
+    std::ptr::null_mut()
+}
+
+/// InternetConnectA/W (8 arguments): no connection (ERROR_INTERNET_NAME_NOT_RESOLVED – the
+/// same number as WinHTTP's)
+unsafe extern "system" fn null_handle_inet8(_h: *mut c_void, _server: *const c_void, _port: u16, _user: *const c_void, _pass: *const c_void, _service: u32, _flags: u32, _ctx: usize) -> *mut c_void {
+    note("InternetConnect");
+    SetLastError(ERROR_WINHTTP_NAME_NOT_RESOLVED);
+    std::ptr::null_mut()
+}
+
+/// InternetOpenUrlA/W (6 arguments)
+unsafe extern "system" fn null_handle_inet6(_h: *mut c_void, _url: *const c_void, _headers: *const c_void, _hlen: u32, _flags: u32, _ctx: usize) -> *mut c_void {
+    note("InternetOpenUrl");
+    SetLastError(ERROR_WINHTTP_NAME_NOT_RESOLVED);
+    std::ptr::null_mut()
+}
+
+/// HttpSendRequestA/W and HttpSendRequestExA/W (5 arguments each): FALSE
+unsafe extern "system" fn false_inet5(_req: *mut c_void, _a: *const c_void, _b: usize, _c: *const c_void, _d: usize) -> i32 {
+    note("HttpSendRequest");
+    SetLastError(ERROR_WINHTTP_NAME_NOT_RESOLVED);
+    0
+}
+
+unsafe extern "system" fn send_request(_req: *mut c_void, _headers: *const u16, _hlen: u32, _opt: *const c_void, _olen: u32, _total: u32, _ctx: usize) -> i32 {
+    note("WinHttpSendRequest");
+    SetLastError(ERROR_WINHTTP_NAME_NOT_RESOLVED);
+    0
+}
+
+/// A socket bound to every interface (or to one of this machine's addresses) is bound to
+/// loopback instead, on the same port: the bind succeeds as on a console without a network, the
+/// title's own loopback traffic still reaches it, nothing from the network does – and Windows does
+/// not ask to let the network in (a retail game binds UDP 3074 on 0.0.0.0 at start).
+/// A dual-stack socket (`IPV6_V6ONLY=0`) bound to `::` ends up on `::1` only: IPv4 loopback
+/// connections to it are no longer accepted. Winsock refuses the older 24-byte `sockaddr_in6` itself
+/// (WSAEFAULT), so that form fails as it does without the hook.
+unsafe extern "system" fn bind(s: usize, name: *const u8, len: i32) -> i32 {
+    if loopback(name, len) {
+        return orig_bind(s, name, len);
+    }
+    match if name.is_null() || len < 2 { 0 } else { (name as *const u16).read_unaligned() } {
+        // sockaddr_in: family, port, address
+        2 if len >= 16 => {
+            let mut a = [0u8; 16];
+            std::ptr::copy_nonoverlapping(name, a.as_mut_ptr(), 16);
+            a[4..8].copy_from_slice(&[127, 0, 0, 1]);
+            let r = orig_bind(s, a.as_ptr(), 16);
+            if r == 0 {
+                note_bind("127.0.0.1");
+            }
+            r
+        }
+        // sockaddr_in6: family, port, flow info, address, scope id (absent from the 24-byte form)
+        23 if len >= 24 => {
+            let n = len.min(28) as usize;
+            let mut a = [0u8; 28];
+            std::ptr::copy_nonoverlapping(name, a.as_mut_ptr(), n);
+            a[8..24].fill(0);
+            a[23] = 1;
+            a[24..28].fill(0);
+            let r = orig_bind(s, a.as_ptr(), n as i32);
+            if r == 0 {
+                note_bind("::1");
+            }
+            r
+        }
+        _ => orig_bind(s, name, len),
+    }
+}
+
+unsafe extern "system" fn connect(s: usize, name: *const u8, len: i32) -> i32 {
+    if loopback(name, len) {
+        return orig_connect(s, name, len);
+    }
+    unreachable_net("connect")
+}
+
+unsafe extern "system" fn sendto(s: usize, buf: *const u8, len: i32, flags: i32, to: *const u8, tolen: i32) -> i32 {
+    if to.is_null() || loopback(to, tolen) {
+        return orig_sendto(s, buf, len, flags, to, tolen);
+    }
+    unreachable_net("sendto")
+}
+
+unsafe extern "system" fn wsa_connect(s: usize, name: *const u8, len: i32, _a: *const c_void, _b: *mut c_void, _c: *const c_void, _d: *const c_void) -> i32 {
+    connect(s, name, len)
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe extern "system" fn wsa_send_to(_s: usize, _bufs: *const c_void, _n: u32, _sent: *mut u32, _flags: u32, _to: *const u8, _tolen: i32, _ov: *mut c_void, _cb: *const c_void) -> i32 {
+    unreachable_net("WSASendTo")
+}
+
+/// WSASendMsg has its destination in the message (WSAMSG begins with the address and its
+/// length), so a datagram sent with it needs neither `sendto` nor `connect`. As in `sendto`:
+/// no address (a connected socket) or loopback goes to the original.
+unsafe extern "system" fn wsa_send_msg(s: usize, msg: *const c_void, flags: u32, sent: *mut u32, ov: *mut c_void, cb: *const c_void) -> i32 {
+    let (to, tolen) = if msg.is_null() { (std::ptr::null(), 0) } else { ((msg as *const *const u8).read_unaligned(), (msg as *const i32).byte_add(8).read_unaligned()) };
+    if to.is_null() || loopback(to, tolen) {
+        return orig_wsa_send_msg(s, msg, flags, sent, ov, cb);
+    }
+    unreachable_net("WSASendMsg")
+}
+
+unsafe extern "system" fn gethostbyname(_name: *const u8) -> *mut c_void {
+    note("gethostbyname");
+    WSASetLastError(WSAHOST_NOT_FOUND);
+    std::ptr::null_mut()
+}
+
+unsafe extern "system" fn getaddrinfo(node: *const c_void, _service: *const c_void, _hints: *const c_void, out: *mut *mut c_void) -> i32 {
+    let name = if node.is_null() { String::new() } else { crate::util::from_ansi_ptr(node as *const u8).unwrap_or_default() };
+    if local_name(&name) {
+        return orig_getaddrinfo(node as *const u8, _service as *const u8, _hints, out);
+    }
+    note(&format!("getaddrinfo({name})"));
+    if !out.is_null() {
+        *out = std::ptr::null_mut();
+    }
+    WSAHOST_NOT_FOUND
+}
+
+unsafe extern "system" fn getaddrinfo_w(node: *const u16, _service: *const u16, _hints: *const c_void, out: *mut *mut c_void) -> i32 {
+    let name = if node.is_null() { String::new() } else { crate::util::from_wide_ptr(node).unwrap_or_default() };
+    if local_name(&name) {
+        return orig_getaddrinfo_w(node, _service, _hints, out);
+    }
+    note(&format!("GetAddrInfoW({name})"));
+    if !out.is_null() {
+        *out = std::ptr::null_mut();
+    }
+    WSAHOST_NOT_FOUND
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe extern "system" fn getaddrinfo_ex(n: *const u16, s: *const u16, ns: u32, id: *const c_void, hints: *const c_void, out: *mut *mut c_void, t: *const c_void, ov: *mut c_void, cb: *const c_void, h: *mut c_void) -> i32 {
+    let name = if n.is_null() { String::new() } else { crate::util::from_wide_ptr(n).unwrap_or_default() };
+    if local_name(&name) {
+        return orig_getaddrinfo_ex(n, s, ns, id, hints, out, t, ov, cb, h);
+    }
+    note(&format!("GetAddrInfoExW({name})"));
+    if !out.is_null() {
+        *out = std::ptr::null_mut();
+    }
+    WSAHOST_NOT_FOUND
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_loopback_goes_through() {
+        let v4 = |a: [u8; 4]| [2, 0, 0, 80, a[0], a[1], a[2], a[3], 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut v6 = [0u8; 28];
+        v6[0] = 23;
+        v6[23] = 1;
+        unsafe {
+            assert!(loopback(v4([127, 0, 0, 1]).as_ptr(), 16));
+            assert!(!loopback(v4([8, 8, 8, 8]).as_ptr(), 16));
+            assert!(loopback(v6.as_ptr(), 28));
+            v6[8] = 0x20;
+            assert!(!loopback(v6.as_ptr(), 28));
+            let mapped = |a: [u8; 4]| {
+                let mut m = [0u8; 28];
+                m[0] = 23;
+                m[18..24].copy_from_slice(&[0xff, 0xff, a[0], a[1], a[2], a[3]]);
+                m
+            };
+            assert!(loopback(mapped([127, 0, 0, 1]).as_ptr(), 28));
+            assert!(!loopback(mapped([8, 8, 8, 8]).as_ptr(), 28));
+            assert_eq!(connect(usize::MAX, v4([8, 8, 8, 8]).as_ptr(), 16), -1);
+            assert_eq!(send_request(std::ptr::null_mut(), std::ptr::null(), 0, std::ptr::null(), 0, 0, 0), 0);
+        }
+    }
+
+    /// With the system hooks, the system's own functions refuse – found the way a crash
+    /// reporter can find them, through GetProcAddress, not the title's imports (#305) – and
+    /// what may go through still reaches the original.
+    #[test]
+    fn the_systems_own_network_functions_refuse() {
+        use windows_sys::Win32::Foundation::GetLastError;
+        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        install_system_hooks();
+        unsafe {
+            let f = |dll: &str, name: &[u8]| GetProcAddress(LoadLibraryW(crate::util::wide(dll).as_ptr()), name.as_ptr()).expect("export") as usize;
+            let send: unsafe extern "system" fn(*mut c_void, *const u16, u32, *const c_void, u32, u32, usize) -> i32 = std::mem::transmute(f("winhttp.dll", b"WinHttpSendRequest\0"));
+            SetLastError(0);
+            assert_eq!(send(1 as *mut c_void, std::ptr::null(), 0, std::ptr::null(), 0, 0, 0), 0);
+            assert_eq!(GetLastError(), ERROR_WINHTTP_NAME_NOT_RESOLVED);
+            let open_url: unsafe extern "system" fn(*mut c_void, *const u16, *const u16, u32, u32, usize) -> *mut c_void = std::mem::transmute(f("wininet.dll", b"InternetOpenUrlW\0"));
+            assert!(open_url(1 as *mut c_void, crate::util::wide("https://example.com/").as_ptr(), std::ptr::null(), 0, 0, 0).is_null());
+            // a name lookup is refused (11001) – a lookup of localhost reaches the original,
+            // which answers something else (an address, or 10093 without WSAStartup)
+            let gai: unsafe extern "system" fn(*const u8, *const u8, *const c_void, *mut *mut c_void) -> i32 = std::mem::transmute(f("ws2_32.dll", b"getaddrinfo\0"));
+            let mut out = std::ptr::null_mut();
+            assert_eq!(gai(b"example.com\0".as_ptr(), std::ptr::null(), std::ptr::null(), &mut out), WSAHOST_NOT_FOUND);
+            assert!(out.is_null());
+            assert_ne!(gai(b"localhost\0".as_ptr(), std::ptr::null(), std::ptr::null(), &mut out), WSAHOST_NOT_FOUND);
+            // GetAddrInfoExW, which the async lookups use, answers local names the same way
+            type Ex = unsafe extern "system" fn(*const u16, *const u16, u32, *const c_void, *const c_void, *mut *mut c_void, *const c_void, *mut c_void, *const c_void, *mut c_void) -> i32;
+            let gai_ex: Ex = std::mem::transmute(f("ws2_32.dll", b"GetAddrInfoExW\0"));
+            let (none, no_ptr) = (std::ptr::null::<c_void>(), std::ptr::null_mut::<c_void>());
+            let (host, local) = (crate::util::wide("example.com"), crate::util::wide("localhost"));
+            out = std::ptr::null_mut();
+            assert_eq!(gai_ex(host.as_ptr(), std::ptr::null(), 0, none, none, &mut out, none, no_ptr, none, no_ptr), WSAHOST_NOT_FOUND);
+            assert!(out.is_null());
+            assert_ne!(gai_ex(local.as_ptr(), std::ptr::null(), 0, none, none, &mut out, none, no_ptr, none, no_ptr), WSAHOST_NOT_FOUND);
+        }
+    }
+
+    /// WSASendMsg, found as the functions above are: a datagram to another host is refused.
+    /// No socket is needed to see who answers – the hook refuses before it looks at the socket
+    /// (10051), the system's own function says something else (10038 not a socket, or 10093
+    /// without WSAStartup), which is also what loopback gets, sent on to it.
+    #[test]
+    fn the_systems_wsasendmsg_refuses() {
+        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        #[link(name = "ws2_32", kind = "raw-dylib")]
+        extern "system" {
+            fn WSAGetLastError() -> i32;
+        }
+        install_system_hooks();
+        unsafe {
+            let f = GetProcAddress(LoadLibraryW(crate::util::wide("ws2_32.dll").as_ptr()), b"WSASendMsg\0".as_ptr()).expect("export") as usize;
+            let send_msg: unsafe extern "system" fn(usize, *const c_void, u32, *mut u32, *mut c_void, *const c_void) -> i32 = std::mem::transmute(f);
+            let mut to = [2u8, 0, 0, 53, 8, 8, 8, 8, 0, 0, 0, 0, 0, 0, 0, 0];
+            let mut byte = [0u8];
+            // WSABUF { len, buf }, WSAMSG { name, namelen, lpBuffers, dwBufferCount, Control, dwFlags }
+            let buf = [1usize, byte.as_mut_ptr() as usize];
+            let mut sent = 0u32;
+            let mut send = |to: &[u8; 16]| {
+                let msg = [to.as_ptr() as usize, 16, buf.as_ptr() as usize, 1, 0, 0, 0];
+                WSASetLastError(0);
+                assert_eq!(send_msg(usize::MAX, msg.as_ptr() as *const c_void, 0, &mut sent, std::ptr::null_mut(), std::ptr::null()), -1);
+                WSAGetLastError()
+            };
+            assert_eq!(send(&to), WSAENETUNREACH);
+            to[4..8].copy_from_slice(&[127, 0, 0, 1]);
+            assert_ne!(send(&to), WSAENETUNREACH);
+        }
+    }
+
+    /// A socket bound to every interface ends up on loopback, on the port asked for, and
+    /// loopback traffic still reaches it; a loopback bind is left as it is.
+    #[test]
+    fn a_bind_to_every_interface_stays_on_loopback() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener, TcpStream, UdpSocket};
+        install_system_hooks();
+        let udp = UdpSocket::bind("0.0.0.0:0").expect("bind");
+        let at = udp.local_addr().unwrap();
+        assert_eq!(at.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let other = UdpSocket::bind("127.0.0.1:0").expect("bind");
+        assert_eq!(other.local_addr().unwrap().ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        other.send_to(b"xcl", at).expect("send over loopback");
+        let mut buf = [0u8; 8];
+        assert_eq!(udp.recv_from(&mut buf).unwrap().0, 3);
+        let tcp = TcpListener::bind("0.0.0.0:0").expect("bind");
+        let at = tcp.local_addr().unwrap();
+        assert_eq!(at.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        TcpStream::connect(at).expect("connect over loopback");
+        // IPv6 when the machine has it
+        if let Ok(v6) = UdpSocket::bind("[::]:0") {
+            assert_eq!(v6.local_addr().unwrap().ip(), IpAddr::V6(Ipv6Addr::LOCALHOST));
+        }
+    }
+
+    #[link(name = "ws2_32", kind = "raw-dylib")]
+    extern "system" {
+        fn WSAStartup(version: u16, data: *mut u8) -> i32;
+        fn socket(af: i32, kind: i32, protocol: i32) -> usize;
+        fn closesocket(s: usize) -> i32;
+        fn getsockname(s: usize, name: *mut u8, len: *mut i32) -> i32;
+        fn setsockopt(s: usize, level: i32, name: i32, value: *const u8, len: i32) -> i32;
+        fn listen(s: usize, backlog: i32) -> i32;
+        fn WSAGetLastError() -> i32;
+    }
+
+    const AF_INET6: i32 = 23;
+    const IPPROTO_IPV6: i32 = 41;
+    const IPV6_V6ONLY: i32 = 27;
+    const WSAEFAULT: i32 = 10014;
+
+    /// A `sockaddr_in6` of `len` bytes (24: no scope id; 28: with it; any other length is cut or
+    /// zero padded) for `addr` and `port`, with `scope` as the scope id.
+    fn v6_addr(port: u16, addr: [u8; 16], scope: u32, len: usize) -> Vec<u8> {
+        let mut a = vec![0u8; 28];
+        a[0] = AF_INET6 as u8;
+        a[2..4].copy_from_slice(&port.to_be_bytes());
+        a[8..24].copy_from_slice(&addr);
+        a[24..28].copy_from_slice(&scope.to_le_bytes());
+        a.resize(len, 0);
+        a
+    }
+
+    /// An `AF_INET6` socket (`SOCK_DGRAM` or `SOCK_STREAM`) with `IPV6_V6ONLY` as asked, or `None`
+    /// when the machine has no IPv6 (the test is then skipped).
+    fn v6_socket(stream: bool, v6_only: bool) -> Option<usize> {
+        unsafe {
+            let mut data = [0u8; 512];
+            WSAStartup(0x0202, data.as_mut_ptr());
+            let s = socket(AF_INET6, if stream { 1 } else { 2 }, 0);
+            if s == usize::MAX {
+                eprintln!("SKIPPED: no IPv6");
+                return None;
+            }
+            assert_eq!(setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, &(v6_only as u32) as *const u32 as *const u8, 4), 0);
+            Some(s)
+        }
+    }
+
+    /// `(address, port)` the socket is bound to, from `getsockname`.
+    fn v6_name(s: usize) -> ([u8; 16], u16) {
+        let mut a = [0u8; 28];
+        let mut len = a.len() as i32;
+        assert_eq!(unsafe { getsockname(s, a.as_mut_ptr(), &mut len) }, 0);
+        assert_eq!((len, a[0]), (28, AF_INET6 as u8));
+        (a[8..24].try_into().unwrap(), u16::from_be_bytes([a[2], a[3]]))
+    }
+
+    const LOOPBACK6: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+
+    /// The system's `bind` with a 28-byte `sockaddr_in6`: `::` – and any other address of the
+    /// network – ends up on `::1`, the port asked for is kept (and the scope id dropped), `::1`
+    /// stays as it is.
+    #[test]
+    fn an_ipv6_bind_stays_on_loopback() {
+        install_system_hooks();
+        // a free port, to see that the rewrite keeps it
+        let Some(probe) = v6_socket(false, true) else { return };
+        let any = v6_addr(0, [0; 16], 0, 28);
+        assert_eq!(unsafe { real_bind(probe, any.as_ptr(), 28) }, 0);
+        let (at, port) = v6_name(probe);
+        assert_eq!((at, unsafe { closesocket(probe) }), (LOOPBACK6, 0));
+        let mut global = [0u8; 16];
+        global[..4].copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8]); // 2001:db8::1, documentation prefix: not ours
+        global[15] = 1;
+        for (addr, scope, len, port) in [
+            ([0u8; 16], 0, 28, port),
+            ([0u8; 16], 7, 28, port),
+            (global, 0, 28, 0),
+            (LOOPBACK6, 0, 28, 0),
+        ] {
+            let s = v6_socket(false, true).unwrap();
+            let name = v6_addr(port, addr, scope, len);
+            let r = unsafe { real_bind(s, name.as_ptr(), len as i32) };
+            assert_eq!(r, 0, "bind of {addr:?} ({len} bytes), WSA error {}", unsafe { WSAGetLastError() });
+            let (at, bound) = v6_name(s);
+            assert_eq!(at, LOOPBACK6, "{addr:?} ({len} bytes)");
+            assert!(bound != 0 && (port == 0 || bound == port));
+            unsafe { closesocket(s) };
+        }
+    }
+
+    /// A `sockaddr_in6` of less than 28 bytes (Winsock refuses the older 24-byte form too,
+    /// WSAEFAULT) is passed on as it is, not rewritten and not read past its length: the original
+    /// `bind` refuses it and the socket stays unbound. The buffers are the exact size.
+    #[test]
+    fn a_sockaddr_in6_under_28_bytes_is_left_alone() {
+        install_system_hooks();
+        let Some(s) = v6_socket(false, true) else { return };
+        for (len, addr) in [(0usize, [0u8; 16]), (2, [0; 16]), (8, [0; 16]), (20, [0; 16]), (23, [0; 16]), (24, [0; 16]), (24, LOOPBACK6)] {
+            let name = v6_addr(0, addr, 0, len).into_boxed_slice();
+            assert_eq!(unsafe { real_bind(s, name.as_ptr(), len as i32) }, -1, "{len} bytes");
+            assert_eq!(unsafe { WSAGetLastError() }, WSAEFAULT, "{len} bytes");
+        }
+        assert_eq!(unsafe { real_bind(s, std::ptr::null(), 28) }, -1);
+        assert_eq!(unsafe { real_bind(s, std::ptr::null(), 0) }, -1);
+        // still unbound: a bind rewritten by mistake would have taken it
+        let (mut a, mut len) = ([0u8; 28], 28);
+        assert_eq!(unsafe { getsockname(s, a.as_mut_ptr(), &mut len) }, -1);
+        assert_eq!(unsafe { WSAGetLastError() }, 10022); // WSAEINVAL: not bound
+        unsafe { closesocket(s) };
+    }
+
+    /// A dual-stack socket (`IPV6_V6ONLY=0`) bound to `::` is on `::1` only: an IPv6 loopback
+    /// connection reaches it, an IPv4 one to the same port (127.0.0.1, which a dual-stack `::` would
+    /// take) is refused. This is the behaviour the hook documents (#568): a title that expects IPv4
+    /// loopback traffic on a `::` socket gets none with `XCL_NETWORK=0`.
+    #[test]
+    fn a_dual_stack_bind_is_on_ipv6_loopback_only() {
+        use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+        install_system_hooks();
+        let Some(s) = v6_socket(true, false) else { return };
+        let any = v6_addr(0, [0; 16], 0, 28);
+        assert_eq!(unsafe { real_bind(s, any.as_ptr(), 28) }, 0);
+        assert_eq!(unsafe { listen(s, 1) }, 0);
+        let (at, port) = v6_name(s);
+        assert_eq!(at, LOOPBACK6);
+        TcpStream::connect(SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port))).expect("IPv6 loopback connects");
+        let v4 = TcpStream::connect(SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
+        assert_eq!(v4.expect_err("IPv4 loopback is refused").kind(), std::io::ErrorKind::ConnectionRefused);
+        unsafe { closesocket(s) };
+    }
+}

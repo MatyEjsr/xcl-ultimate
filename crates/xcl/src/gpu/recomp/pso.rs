@@ -1,0 +1,3742 @@
+//! Console shaders in pipeline states: a shader blob a title passes to Create*PipelineState
+//! (DXBC container with XDAT/XBCH/FSSM, no usable DXIL) becomes DXIL through the recompiler,
+//! and the pipeline gets XCL's shader ABI root signature instead of the title's one:
+//! root UAVs u0 `io` (initial SGPRs = user data), u1 `res`, u2 `mem` (flat memory), plus the
+//! directly indexed descriptor heaps (images / samplers). Mapping the title's root arguments
+//! onto that ABI at draw time is the next step (needs the console runtime's user-data layout).
+
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+
+use windows::Win32::Graphics::Direct3D::ID3DBlob;
+use windows::Win32::Graphics::Direct3D12::*;
+
+use super::{dxc, interface, translate, Mode, Options};
+use crate::gpu::xbox;
+
+#[cfg(test)]
+mod offline_cold_profile;
+pub(crate) mod hang_fallback;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Stage {
+    Vertex,
+    Pixel,
+    /// Direct-DXIL pixel shader with console-register-packed ISG1 for 1-pass native MS linkage
+    PixelPacked,
+    Compute,
+    Mesh,
+    /// 1-pass native `ms_6_6` (`console_native_mesh_packed`), cached separately from two-pass `Stage::Mesh`
+    /// by MS container + linked PS input signature + packing flag (`native_mesh_key_blob`)
+    NativeMesh,
+    /// a legacy GS pipeline's compute pass: the ES variant of its VS + the GS
+    /// (`console_geometry`), cached by both containers (`geometry_key_blob`)
+    Geometry,
+}
+
+/// Output-affecting process policy for a compute shader translation. This is kept semantic:
+/// diagnostic/cache switches are absent, while environment values are normalized to the choices
+/// the translators actually make.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ComputePolicyKey {
+    pub direct: bool,
+    pub structured: bool,
+    pub precise_x64_masks: bool,
+    pub wave64_spin: bool,
+    pub safe_barrier: bool,
+    pub direct_compact: Option<bool>,
+    pub direct_compact_nest: Option<String>,
+    pub direct_piece_limit: usize,
+    pub per_lane: bool,
+    pub disabled_dxil_optimizations: u8,
+}
+
+pub(crate) fn compute_policy_key() -> ComputePolicyKey {
+    let direct = crate::gpu::dxil::kernel::enabled();
+    let disabled = std::env::var("XCL_DXIL_NO_OPT").unwrap_or_default();
+    let skip = |name: &str| disabled.split(',').any(|v| {
+        let v = v.trim();
+        v == name || v == "all"
+    });
+    ComputePolicyKey {
+        direct,
+        structured: std::env::var_os("XCL_RECOMP_NO_STRUCTURED").is_none(),
+        precise_x64_masks: super::x64_masks::precise_masks(),
+        wave64_spin: std::env::var("XCL_WAVE64_SPIN").map_or(true, |v| v.trim() != "0"),
+        safe_barrier: std::env::var("XCL_SAFE_BARRIER").map_or(true, |v| v.trim() != "0"),
+        // The HLSL path can route enormous compute programs through the direct translator too.
+        direct_compact: crate::gpu::dxil::kernel::compact_mode(),
+        direct_compact_nest: crate::gpu::dxil::kernel::compact_nest_tag(),
+        direct_piece_limit: crate::gpu::dxil::kernel::dispatch_piece_limit(),
+        per_lane: crate::gpu::recomp::lower_dxil::enabled(),
+        disabled_dxil_optimizations: ["phi", "cse", "dce", "merge"]
+            .iter()
+            .enumerate()
+            .fold(0, |bits, (i, name)| bits | ((skip(name) as u8) << i)),
+    }
+}
+
+/// A console (xbox-native) shader container?
+pub fn is_console(blob: &[u8]) -> bool {
+    xbox::is_xbox(blob) || fspx(blob).is_some()
+}
+
+/// A compute program in the console driver's own container (an `ACCC` part holding `FSPX`),
+/// what AMD FidelityFX (FSR4) creates its passes from on the console: no DXIL, the RDNA2
+/// code with its thread geometry and COMPUTE_PGM_RSRC2.
+pub struct Fspx<'a> {
+    pub threads: [u32; 3],
+    pub rsrc1: u32,
+    pub rsrc2: u32,
+    /// RDNA2 code, from its first instruction to the last `s_endpgm`
+    pub code: &'a [u8],
+}
+
+/// `FSPX`: 'FSPX', version, entry count, size, then 16-byte entries (type, offset, size, 0)
+/// from +0x10, offsets from the start of FSPX. Type 0 (0x1C bytes): numthreads as u16 x3 at
+/// +0x0C, RSRC1 at +0x14, RSRC2 at +0x18; type 1: a 0x14-byte hash; type 6: the code behind
+/// a 0x24-byte header (the v_nop hash prologue); type 7: resource declarations (32-byte
+/// records). Read from FSR4's pipelines (the console upscaler's "NewBE" path).
+pub fn fspx(blob: &[u8]) -> Option<Fspx<'_>> {
+    let parts = crate::gpu::shader::container_parts(blob)?;
+    let p = parts.iter().find(|p| p.fourcc == "ACCC")?;
+    let part = blob.get(p.offset..p.offset + p.size)?;
+    let u32_at = |b: &[u8], o: usize| b.get(o..o + 4).map(|x| u32::from_le_bytes(x.try_into().unwrap()));
+    if part.get(..4)? != b"FSPX" {
+        return None;
+    }
+    let n = u32_at(part, 8)? as usize;
+    let entry = |ty: u32| -> Option<&[u8]> {
+        (0..n.min(32)).find_map(|e| {
+            let at = 0x10 + 16 * e;
+            (u32_at(part, at)? == ty).then(|| {
+                let (o, s) = (u32_at(part, at + 4)? as usize, u32_at(part, at + 8)? as usize);
+                part.get(o..o.checked_add(s)?)
+            })?
+        })
+    };
+    let head = entry(0)?;
+    let u16_at = |o: usize| head.get(o..o + 2).map(|x| u16::from_le_bytes(x.try_into().unwrap()) as u32);
+    let threads = [u16_at(0x0C)?, u16_at(0x0E)?, u16_at(0x10)?];
+    if threads.iter().any(|&t| t == 0 || t > 1024) || threads.iter().product::<u32>() > 1024 {
+        return None;
+    }
+    let code = entry(6)?.get(0x24..)?;
+    // up to the last s_endpgm (the driver pads with s_code_end)
+    let end = (0..code.len() / 4).rev().find(|&i| u32_at(code, 4 * i) == Some(0xBF81_0000))?;
+    Some(Fspx { threads, rsrc1: u32_at(head, 0x14)?, rsrc2: u32_at(head, 0x18)?, code: &code[..4 * (end + 1)] })
+}
+
+/// Memory windows of the title's unified memory (1 without it), with `HEAP_WINDOWS` when
+/// shaders take them from the descriptor heap (`heap_windows`).
+pub fn mem_windows() -> u32 {
+    let title = TITLE_WINDOWS.load(std::sync::atomic::Ordering::Relaxed);
+    if title != 0 {
+        let n = title & !(super::HEAP_WINDOWS | super::HEAP_FLAT);
+        return windows_for_mode(n, title & super::HEAP_WINDOWS != 0 && !SWITCH_FORM.with(|s| s.get()));
+    }
+    windows_for(crate::gpu::uma::get().map_or(1, |u| u.shader_windows() as u32))
+}
+
+/// The title's windows (`mem_windows` with `HEAP_WINDOWS`) for a process without its memory: a
+/// shader preparation worker builds the title's pipelines with them (0: none given).
+static TITLE_WINDOWS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// `mem_windows` is `windows` from here on (a preparation worker: `uma::leave_out`).
+pub fn set_title_windows(windows: u32) {
+    TITLE_WINDOWS.store(windows, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `n` windows as this run's programs take them (`mem_windows`; also the keys
+/// `xcl shaders --precompile` makes, so they are the ones the runtime looks up).
+pub fn windows_for(n: u32) -> u32 {
+    windows_for_mode(n, heap_windows() && !SWITCH_FORM.with(|s| s.get()))
+}
+
+/// `n` windows as shaders take them: from the descriptor heap (`heap`), or in the switch form
+/// over the root UAVs – of which there are `MAX_WINDOWS`, so never more there (the HLSL path
+/// refused a wider switch, and DXIL quietly made it 4: a 16-window run whose heap views could
+/// not be made, or a pipeline the driver refused with them, lost every shader on HLSL).
+fn windows_for_mode(n: u32, heap: bool) -> u32 {
+    if n > 1 && heap {
+        n | super::HEAP_WINDOWS | if heap_flat() { super::HEAP_FLAT } else { 0 }
+    } else {
+        n.min(crate::gpu::uma::MAX_WINDOWS as u32)
+    }
+}
+
+/// `HEAP_FLAT` changes only compute translation; other stages keep their existing cache identity.
+fn windows_for_stage(windows: u32, stage: Stage) -> u32 {
+    if stage == Stage::Compute { windows } else { windows & !super::HEAP_FLAT }
+}
+
+thread_local! {
+    /// this thread translates in the switch form (`in_switch_form`)
+    static SWITCH_FORM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with this thread's translations in the switch form over root UAVs (`mem_windows`
+/// without `HEAP_WINDOWS`, so other cache keys): for a pipeline the driver would not build with
+/// heap windows. The root signature and the binds are the same for both forms.
+pub fn in_switch_form<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SWITCH_FORM.with(|s| s.set(self.0));
+        }
+    }
+    let _restore = Restore(SWITCH_FORM.with(|s| s.replace(true)));
+    f()
+}
+
+/// Whether translated shaders reach the memory windows through the shared descriptor heap
+/// (`Options::heap_windows`; descriptors `MEM_HEAP_BASE`.. made by `console_heap::set_window_views`)
+/// instead of a `switch` over root UAVs. Opt-in: on with `XCL_HEAP_WINDOWS=1`, unless the views
+/// could not be made (no shared heap: then the switch, as before). Off by default: two NVIDIA
+/// setups failed with it (the driver's compiler ending the process; a device removal when the
+/// views are made on an 8 GB card) that other machines do not show.
+pub fn heap_windows() -> bool {
+    static ENV: OnceLock<bool> = OnceLock::new();
+    *ENV.get_or_init(|| std::env::var("XCL_HEAP_WINDOWS").is_ok_and(|v| v.trim() == "1")) && !crate::hle::d3d12x::console_heap::window_views_failed()
+}
+
+/// `XCL_HEAP_FLAT=1` (with heap windows): the direct DXIL translator reads a compute stage's heap
+/// windows without a branch per access (`HEAP_FLAT`). Opt-in while it is measured.
+pub fn heap_flat() -> bool {
+    static ENV: OnceLock<bool> = OnceLock::new();
+    *ENV.get_or_init(|| std::env::var("XCL_HEAP_FLAT").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// A static sampler of a translated program: (S#, comparison) – see `Translation`.
+pub type StaticSampler = ([u32; 4], bool);
+
+/// A console shader as PC DXIL and the static samplers it needs in its root signature.
+#[derive(Clone)]
+pub struct Compiled {
+    pub dispatch_chain: Option<std::sync::Arc<crate::gpu::dxil::kernel::DispatchChain>>,
+    pub dxil: Vec<u8>,
+    pub samplers: Vec<StaticSampler>,
+    pub dispatch_remap: Option<(u32, u32)>,
+}
+
+/// Translate a console shader for `stage` to signed DXIL (DXC, disk-cached); its static
+/// samplers take registers from `sampler_base` (space 1).
+/// Fails when the blob is not a console shader or the program is not fully translated.
+pub fn console_to_dxil(blob: &[u8], stage: Stage, sampler_base: u32) -> Result<Compiled, String> {
+    console_to_dxil_for(blob, stage, sampler_base, false)
+}
+
+/// `console_to_dxil` for a GPU that runs only 32-lane waves when `split_wave64`
+/// (`wave32_only_for_device`): a wave64 compute program gets the split form
+/// (`Options::split_wave64`) instead of `[WaveSize(64)]`, which such a driver rejects.
+/// Finished shaders are also kept in memory (`ShaderCache`): pipelines share their shaders.
+pub fn console_to_dxil_for(blob: &[u8], stage: Stage, sampler_base: u32, split_wave64: bool) -> Result<Compiled, String> {
+    console_to_dxil_in(blob, stage, sampler_base, split_wave64, mem_windows())
+}
+
+/// `console_to_dxil_for` for a pixel shader whose PSO binds one or more 32-bit-channel render
+/// targets (`rt32_mask`: bit `k` set when `RTVFormats[k]` is `R32*` / `R32G32*` / `R32G32B32*` /
+/// `R32G32B32A32*`). When `rt32_mask == 0`, this uses the exact same cache key as
+/// `console_to_dxil_for`.
+pub fn console_ps_to_dxil_for(blob: &[u8], sampler_base: u32, split_wave64: bool, rt32_mask: u8) -> Result<Compiled, String> {
+    console_to_dxil_in_with(blob, Stage::Pixel, sampler_base, split_wave64, mem_windows(), rt32_mask)
+}
+
+/// Whether a console pixel shader's `ISG1` has shared console registers that console-register
+/// packing compacts into fewer signature rows for 1-pass native `ms_6_6` linkage.
+pub fn ps_needs_packed_isg1(blob: &[u8]) -> bool {
+    let (ins, _) = crate::gpu::dxbc::signatures(blob);
+    crate::gpu::dxil::kernel::ps_needs_packed_isg1(&ins)
+}
+
+/// Direct-DXIL pixel shader with console-register-packed `ISG1` for 1-pass native `ms_6_6`
+/// linkage (zero HLSL fallback — returns `Err` when direct graphics cannot translate this PS
+/// or PS debug hooks are active, so the caller can fall back cleanly to unpacked linkage).
+pub fn console_ps_packed_to_dxil_for(blob: &[u8], sampler_base: u32, split_wave64: bool, rt32_mask: u8) -> Result<Compiled, String> {
+    if !crate::gpu::dxil::kernel::enabled_graphics() {
+        return Err("packed PS requires direct graphics".into());
+    }
+    let ps_debug = debug_color(blob).is_some()
+        || ["XCL_DEBUG_LOD0", "XCL_DEBUG_PS_SUB", "XCL_DEBUG_PS_EXPR"].iter().any(|v| std::env::var_os(v).is_some());
+    if ps_debug {
+        return Err("packed PS disabled under PS debug hooks".into());
+    }
+    let windows = windows_for_stage(mem_windows(), Stage::PixelPacked);
+    let compile_one = || {
+        if dxc::defer() {
+            return Err("DXIL not compiled yet".into());
+        }
+        direct_graphics(blob, Stage::PixelPacked, sampler_base, windows, split_wave64, rt32_mask)
+    };
+    if !cache_allowed(Stage::PixelPacked, |name| std::env::var_os(name).is_some()) {
+        return compile_one();
+    }
+    let dir = dxc::cache_dir();
+    let key = ShaderKey {
+        hash: crate::gpu::shader::fnv64(blob),
+        stage: Stage::PixelPacked,
+        sampler_base,
+        windows,
+        split_wave64,
+        rt32_mask,
+        cache_dir: dir.clone(),
+    };
+    let from_disk = || translated::cached_for(&dir, blob, Stage::PixelPacked, sampler_base, windows, split_wave64, rt32_mask, || compile_one().map(|c| (c, true)));
+    cached_shader(shader_cache(), key, blob, from_disk).map(|shader| shader.as_ref().clone())
+}
+
+/// Global in-memory cache for translated shaders shared by `console_to_dxil_in` and `console_mesh`.
+fn shader_cache() -> &'static Mutex<ShaderCache> {
+    static CACHE: OnceLock<Mutex<ShaderCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(ShaderCache::new(64 << 20)))
+}
+
+/// `console_to_dxil_for` with the title's memory windows given (`xcl shaders --precompile`
+/// fills the caches without a title: the same keys as at its run).
+pub fn console_to_dxil_in(blob: &[u8], stage: Stage, sampler_base: u32, split_wave64: bool, windows: u32) -> Result<Compiled, String> {
+    console_to_dxil_in_with(blob, stage, sampler_base, split_wave64, windows, 0)
+}
+
+fn console_to_dxil_in_with(blob: &[u8], stage: Stage, sampler_base: u32, split_wave64: bool, windows: u32, rt32_mask: u8) -> Result<Compiled, String> {
+    let windows = windows_for_stage(windows, stage);
+    let rt32_mask = if stage == Stage::Pixel { rt32_mask } else { 0 };
+    let compile_one = || compile_console_shader(blob, stage, sampler_base, windows, split_wave64, rt32_mask);
+    // (the compute shader `XCL_DEBUG_CS_SUB` names: neither the memory nor the disk entry of its
+    // bytes, which hold it unchanged – translated again, and the result kept in neither)
+    if !cache_allowed(stage, |name| std::env::var_os(name).is_some()) || cs_subs(blob, stage).is_some() {
+        return compile_one().map(|(c, _)| c);
+    }
+    let key = ShaderKey {
+        hash: crate::gpu::shader::fnv64(blob),
+        stage,
+        sampler_base,
+        windows,
+        split_wave64,
+        rt32_mask,
+        cache_dir: dxc::cache_dir(),
+    };
+    // with `XCL_DIRECT_DXIL` the disk entries live under their own identity (backend tag,
+    // direct translator version, routing mode): never mixed with the HLSL path's entries
+    let from_disk = || translated::cached_for(&dxc::cache_dir(), blob, stage, sampler_base, windows, split_wave64, rt32_mask, compile_one);
+    cached_shader(shader_cache(), key, blob, from_disk).map(|shader| shader.as_ref().clone())
+}
+
+/// Translations on disk: a console program's (DXIL, static samplers) by its bytes, so a run
+/// does not translate again what an earlier run of the same XCL build translated. The DXIL
+/// cache is keyed by the generated HLSL, so it needs the translation first: a retail game's
+/// ~2 800 programs (611 of more than 10 000 instructions) took its loading threads 0.1 - 0.3 s
+/// each at every start. Keyed by two hashes and the length of the bytes, the stage and the
+/// translation parameters; translator sources and the DXC toolchain identify compatible builds.
+/// `XCL_TRANSLATED_CACHE=0` turns it off.
+pub(crate) fn translation_cache_identity() -> u64 { translated::identity() }
+
+mod translated {
+    use super::{Compiled, Stage};
+    use std::path::{Path, PathBuf};
+    use std::sync::OnceLock;
+
+    const MAGIC: &[u8; 8] = b"XCLTRAN3";
+    const ERR_MAGIC: &[u8; 8] = b"XCLTERR1";
+    const MAX_CACHED_ERR_BYTES: usize = 64 * 1024;
+
+    pub(super) fn identity_for(source: &str, toolchain: &str) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for part in ["xcl-translated-cache-v2", source, toolchain] {
+            for byte in part.bytes().chain([0]) {
+                h ^= byte as u64;
+                h = h.wrapping_mul(0x100_0000_01b3);
+            }
+        }
+        h | 1
+    }
+
+    /// The backend producing an entry: the HLSL path, or `XCL_DIRECT_DXIL` routing (whose
+    /// results may also be HLSL fallbacks, so its identity extends the HLSL one).
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(super) enum Backend {
+        Hlsl,
+        /// direct DXIL for compute + the mesh pass (`=1`)
+        DirectCompute,
+        /// direct DXIL for VS / PS too (`=all`)
+        DirectAll,
+    }
+
+    impl Backend {
+        pub(super) fn current() -> Self {
+            match (crate::gpu::dxil::kernel::enabled(), crate::gpu::dxil::kernel::enabled_graphics()) {
+                (_, true) => Backend::DirectAll,
+                (true, false) => Backend::DirectCompute,
+                _ => Backend::Hlsl,
+            }
+        }
+    }
+
+    /// The direct translator's version: `TRANSLATOR_VERSION` and the hash of its sources (build.rs).
+    pub(super) fn direct_version(version: u32, source: &str) -> u64 {
+        identity_for(source, &version.to_string())
+    }
+
+    /// `identity_for` of `backend`: unchanged for the HLSL path (its entries stay valid),
+    /// tagged with the direct translator's version and routing mode otherwise.
+    pub(super) fn identity_with(source: &str, toolchain: &str, backend: Backend, direct_version: u64) -> u64 {
+        let base = identity_for(source, toolchain);
+        let tag = match backend {
+            Backend::Hlsl => return base,
+            Backend::DirectCompute => "compute",
+            Backend::DirectAll => "all",
+        };
+        identity_tagged(base, tag, direct_version)
+    }
+
+    fn identity_tagged(base: u64, tag: &str, direct_version: u64) -> u64 {
+        let mut h = base;
+        for part in ["xcl-direct-dxil", tag, &direct_version.to_string()] {
+            for byte in part.bytes().chain([0]) {
+                h ^= byte as u64;
+                h = h.wrapping_mul(0x100_0000_01b3);
+            }
+        }
+        h | 1
+    }
+
+    /// Translation semantics and the DXC DLLs, independent of link metadata and build profile.
+    /// Zero means the disk cache is disabled.
+    pub(super) fn identity() -> u64 {
+        static I: OnceLock<u64> = OnceLock::new();
+        *I.get_or_init(|| identity_from_source(env!("XCL_TRANSLATOR_SOURCE_ID")))
+    }
+
+    pub(super) fn identity_from_source(source: &str) -> u64 {
+        if std::env::var("XCL_TRANSLATED_CACHE").is_ok_and(|v| v == "0") { return 0; }
+        let id = identity_with(
+            source,
+            super::dxc::toolchain_identity(),
+            Backend::current(),
+            direct_version(crate::gpu::dxil::kernel::TRANSLATOR_VERSION, env!("XCL_DIRECT_DXIL_SOURCE_ID")),
+        );
+        // `XCL_DIRECT_COMPACT=0` or `1`: the compact form forced off or on is another output
+        let id = match crate::gpu::dxil::kernel::compact_mode() {
+            Some(on) if Backend::current() != Backend::Hlsl => identity_for(&id.to_string(), if on { "xcl-direct-compact-1" } else { "xcl-direct-compact-0" }),
+            _ => id,
+        };
+        // `XCL_DIRECT_COMPACT_NEST`: a non-default nesting policy changes the compact IR
+        let id = match crate::gpu::dxil::kernel::compact_nest_tag() {
+            Some(tag) if Backend::current() != Backend::Hlsl => identity_for(&id.to_string(), &tag),
+            _ => id,
+        };
+        let id = if Backend::current() != Backend::Hlsl {
+            identity_for(&id.to_string(), &format!("dispatch-split-{}", crate::gpu::dxil::kernel::dispatch_piece_limit()))
+        } else { id };
+        // `XCL_DXIL_LOOP_GUARD` / `XCL_DXIL_LOOP_SHARE`: another loop guard in the direct programs
+        let id = match crate::gpu::dxil::kernel::loop_guard_tag() {
+            Some(tag) if Backend::current() != Backend::Hlsl => identity_for(&id.to_string(), &tag),
+            _ => id,
+        };
+        // `XCL_X_LDS_ORDER=0`: the split wave64 form without its LDS order, in both translators
+        let id = if crate::gpu::recomp::emit::lds_order_wanted() { id } else { identity_for(&id.to_string(), "xcl-x-lds-order-0") };
+        // `XCL_WAVE64_SPIN_LOG2` / `XCL_NATIVE_BARRIER=0`: other spin bounds and barriers, both translators
+        let id = spin_identity(id);
+        // `XCL_NATIVE_WAVE32=0`: the direct translator's lone halves keep the split form
+        let id = if Backend::current() != Backend::Hlsl && !crate::gpu::dxil::kernel::native_wave32_wanted() {
+            identity_for(&id.to_string(), "xcl-native-wave32-0")
+        } else { id };
+        // `XCL_PS_SKIP_RUN_THROUGH`: pixel shaders run through execz skips with EXEC 0 (on NVIDIA by default)
+        let id = ps_skip_tagged(id, Backend::current() == Backend::DirectAll && crate::gpu::dxil::kernel::ps_skip_run_through());
+        // `XCL_PER_LANE=1` (direct compute only): its entries under their own identity
+        if Backend::current() != Backend::Hlsl && crate::gpu::recomp::lower_dxil::enabled() {
+            identity_for(&id.to_string(), concat!("xcl-per-lane-", env!("XCL_PER_LANE_SOURCE_ID")))
+        } else {
+            id
+        }
+    }
+
+    /// `id` for pixel shaders whose execz skips run through (`kernel::ps_skip_run_through`).
+    pub(super) fn ps_skip_tagged(id: u64, run_through: bool) -> u64 {
+        if run_through { identity_for(&id.to_string(), "xcl-ps-skip-run-through") } else { id }
+    }
+
+    /// a second hash of the bytes, independent of `fnv64`'s
+    fn hash2(b: &[u8]) -> u64 {
+        b.iter().fold(0x9E37_79B9_7F4A_7C15u64, |h, &x| (h ^ x as u64).wrapping_mul(0xFF51_AFD7_ED55_8CCD).rotate_left(29))
+    }
+
+    #[cfg(test)]
+    pub(super) fn file(dir: &Path, ident: u64, blob: &[u8], stage: Stage, sampler_base: u32, windows: u32, split: bool) -> PathBuf {
+        file_for(dir, ident, blob, stage, sampler_base, windows, split, 0)
+    }
+
+    pub(super) fn file_for(dir: &Path, ident: u64, blob: &[u8], stage: Stage, sampler_base: u32, windows: u32, split: bool, rt32_mask: u8) -> PathBuf {
+        let suffix = if rt32_mask != 0 { format!("_rt32_{rt32_mask:02x}") } else { String::new() };
+        dir.join("translated")
+            .join("v2")
+            .join(format!("{ident:016x}"))
+            .join(format!("{:016x}_{stage:?}_{sampler_base}_{windows}_{}{suffix}.bin", crate::gpu::shader::fnv64(blob), split as u8))
+    }
+
+    fn header(ident: u64, blob: &[u8]) -> Vec<u8> {
+        let mut h = MAGIC.to_vec();
+        for v in [ident, blob.len() as u64, hash2(blob)] {
+            h.extend_from_slice(&v.to_le_bytes());
+        }
+        h
+    }
+
+    pub(super) fn load_in(path: &Path, ident: u64, blob: &[u8]) -> Option<Compiled> {
+        let b = {
+            let _stall = crate::stall::span(crate::stall::StallKind::CacheIo);
+            std::fs::read(path)
+        }.ok()?;
+        decode_entry(b, ident, blob)
+    }
+
+    pub(super) fn decode_entry(mut b: Vec<u8>, ident: u64, blob: &[u8]) -> Option<Compiled> {
+        let head = header(ident, blob);
+        let mut r = b.strip_prefix(head.as_slice())?;
+        let u32_ = |r: &mut &[u8]| -> Option<u32> {
+            let (v, rest) = r.split_first_chunk::<4>()?;
+            *r = rest;
+            Some(u32::from_le_bytes(*v))
+        };
+        let ratio = u32_(&mut r)?;
+        let dim = u32_(&mut r)?;
+        let dispatch_remap = (ratio > 1 && dim < 3).then_some((ratio, dim));
+        let n = u32_(&mut r)? as usize;
+        if n > r.len() / 17 {
+            return None;
+        }
+        let mut samplers = Vec::with_capacity(n.min(64));
+        for _ in 0..n {
+            let s = [u32_(&mut r)?, u32_(&mut r)?, u32_(&mut r)?, u32_(&mut r)?];
+            let (&cmp, rest) = r.split_first()?;
+            r = rest;
+            samplers.push((s, cmp != 0));
+        }
+        let len = u32_(&mut r)? as usize;
+        if len == 0 { return None; }
+        let (whole, mut rest) = r.split_at_checked(len)?;
+        if !super::dxc::valid_dxil_container(whole) { return None; }
+        let dispatch_chain = if rest.is_empty() {
+            // Keep the file allocation instead of allocating a second payload-sized buffer.
+            // Split entries still copy below, so the whole shader does not retain all pieces.
+            let start = b.len() - len;
+            b.copy_within(start.., 0);
+            b.truncate(len);
+            return Some(Compiled { dxil: b, samplers, dispatch_chain: None, dispatch_remap });
+        } else {
+            let dwords_per_group = u32_(&mut rest)?;
+            let count = u32_(&mut rest)?;
+            if dwords_per_group == 0 || count < 2 || count as usize > rest.len() / 4 { return None; }
+            let mut pieces = Vec::new();
+            for _ in 0..count {
+                let len = u32_(&mut rest)? as usize;
+                if len == 0 { return None; }
+                let (piece, next) = rest.split_at_checked(len)?;
+                if !super::dxc::valid_dxil_container(piece) { return None; }
+                pieces.push(piece.to_vec());
+                rest = next;
+            }
+            if !rest.is_empty() { return None; }
+            Some(std::sync::Arc::new(crate::gpu::dxil::kernel::DispatchChain { dwords_per_group, pieces }))
+        };
+        Some(Compiled { dxil: whole.to_vec(), samplers, dispatch_chain, dispatch_remap })
+    }
+
+    pub(super) fn store_in(path: &Path, ident: u64, blob: &[u8], c: &Compiled) {
+        if !super::dxc::valid_dxil_container(&c.dxil) {
+            return;
+        }
+        let mut b = header(ident, blob);
+        let (ratio, dim) = c.dispatch_remap.unwrap_or((1, 0));
+        b.extend_from_slice(&ratio.to_le_bytes());
+        b.extend_from_slice(&dim.to_le_bytes());
+        b.extend_from_slice(&(c.samplers.len() as u32).to_le_bytes());
+        for (s, cmp) in &c.samplers {
+            s.iter().for_each(|v| b.extend_from_slice(&v.to_le_bytes()));
+            b.push(*cmp as u8);
+        }
+        b.extend_from_slice(&(c.dxil.len() as u32).to_le_bytes());
+        b.extend_from_slice(&c.dxil);
+        if let Some(chain) = &c.dispatch_chain {
+            b.extend_from_slice(&chain.dwords_per_group.to_le_bytes());
+            b.extend_from_slice(&(chain.pieces.len() as u32).to_le_bytes());
+            for piece in &chain.pieces {
+                b.extend_from_slice(&(piece.len() as u32).to_le_bytes());
+                b.extend_from_slice(piece);
+            }
+        }
+        let Some(dir) = path.parent() else { return };
+        let tmp = dir.join(format!("{}.{}.{:?}.tmp", path.file_name().unwrap_or_default().to_string_lossy(), std::process::id(), std::thread::current().id()));
+        // written whole, then renamed: a reader never sees half a file
+        let written = std::fs::create_dir_all(dir).is_ok() && {
+            let _stall = crate::stall::span(crate::stall::StallKind::CacheIo);
+            std::fs::write(&tmp, &b).is_ok()
+        };
+        let renamed = written && {
+            let _stall = crate::stall::span(crate::stall::StallKind::CacheIo);
+            std::fs::rename(&tmp, path).is_ok()
+        };
+        if written && !renamed {
+            let _stall = crate::stall::span(crate::stall::StallKind::CacheIo);
+            let _ = std::fs::remove_file(path);
+            let retried = {
+                let _stall = crate::stall::span(crate::stall::StallKind::CacheIo);
+                std::fs::rename(&tmp, path).is_ok()
+            };
+            if !retried {
+                let _stall = crate::stall::span(crate::stall::StallKind::CacheIo);
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
+    }
+
+    fn err_header(ident: u64, blob: &[u8]) -> Vec<u8> {
+        let mut h = ERR_MAGIC.to_vec();
+        for v in [ident, blob.len() as u64, hash2(blob)] {
+            h.extend_from_slice(&v.to_le_bytes());
+        }
+        h
+    }
+
+    fn is_cacheable_error(reason: &str) -> bool {
+        if reason.is_empty()
+            || reason.len() > MAX_CACHED_ERR_BYTES
+            || reason == "DXIL not compiled yet"
+        {
+            return false;
+        }
+        // Errors formatted by the lower DXIL cache (`dxc.rs`) are only cacheable when DXC itself
+        // deterministically rejected the HLSL (`: dxc: `, excluding internal compiler errors).
+        // Transient failures such as OOM (`Compile: ... (0x8007000E)`), invalid DXIL containers,
+        // or cross-process mutex lock errors (`DXIL cache: ...`) stay retryable.
+        if reason.starts_with("DXIL cache") {
+            return reason
+                .split_once(": dxc: ")
+                .is_some_and(|(_, tail)| !tail.contains("Internal Compiler error:"));
+        }
+        !reason.contains("dxcompiler.dll not found")
+            && !reason.contains("DxcCreateInstance")
+            && !reason.contains("is too old")
+    }
+
+    pub(super) fn load_err_in(path: &Path, ident: u64, blob: &[u8]) -> Option<String> {
+        let b = {
+            let _stall = crate::stall::span(crate::stall::StallKind::CacheIo);
+            std::fs::read(path)
+        }.ok()?;
+        let head = err_header(ident, blob);
+        let rest = b.strip_prefix(head.as_slice())?;
+        let (len_bytes, msg_bytes) = rest.split_first_chunk::<4>()?;
+        let len = u32::from_le_bytes(*len_bytes) as usize;
+        if len == 0 || len > MAX_CACHED_ERR_BYTES || msg_bytes.len() != len {
+            return None;
+        }
+        String::from_utf8(msg_bytes.to_vec()).ok()
+    }
+
+    pub(super) fn store_err_in(path: &Path, ident: u64, blob: &[u8], reason: &str) {
+        if !is_cacheable_error(reason) {
+            return;
+        }
+        let mut b = err_header(ident, blob);
+        b.extend_from_slice(&(reason.len() as u32).to_le_bytes());
+        b.extend_from_slice(reason.as_bytes());
+        let Some(dir) = path.parent() else { return };
+        let tmp = dir.join(format!("{}.{}.{:?}.tmp", path.file_name().unwrap_or_default().to_string_lossy(), std::process::id(), std::thread::current().id()));
+        let written = std::fs::create_dir_all(dir).is_ok() && {
+            let _stall = crate::stall::span(crate::stall::StallKind::CacheIo);
+            std::fs::write(&tmp, &b).is_ok()
+        };
+        let renamed = written && {
+            let _stall = crate::stall::span(crate::stall::StallKind::CacheIo);
+            std::fs::rename(&tmp, path).is_ok()
+        };
+        if written && !renamed {
+            let _stall = crate::stall::span(crate::stall::StallKind::CacheIo);
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+
+    /// `cached_rerouted` for a translation that is never rerouted (the tests')
+    #[cfg(test)]
+    pub(super) fn cached_in(
+        dir: &Path,
+        ident: u64,
+        blob: &[u8],
+        stage: Stage,
+        sampler_base: u32,
+        windows: u32,
+        split: bool,
+        translate: impl FnOnce() -> Result<Compiled, String>,
+    ) -> Result<Compiled, String> {
+        if ident == 0 {
+            return translate();
+        }
+        let path = file(dir, ident, blob, stage, sampler_base, windows, split);
+        let err_path = path.with_extension("err");
+        if let Some(c) = load_in(&path, ident, blob) {
+            super::dxc::note_memory_hit();
+            return Ok(c);
+        }
+        if let Some(reason) = load_err_in(&err_path, ident, blob) {
+            return Err(reason);
+        }
+        match translate() {
+            Ok(c) => {
+                if !super::dxc::valid_dxil_container(&c.dxil) {
+                    return Err("translated cache: translator returned an invalid DXIL container".into());
+                }
+                if err_path.is_file() {
+                    let _stall = crate::stall::span(crate::stall::StallKind::CacheIo);
+                    let _ = std::fs::remove_file(&err_path);
+                }
+                store_in(&path, ident, blob, &c);
+                Ok(c)
+            }
+            Err(reason) => {
+                if !super::dxc::cached_only_missed() && is_cacheable_error(&reason) {
+                    store_err_in(&err_path, ident, blob, &reason);
+                }
+                Err(reason)
+            }
+        }
+    }
+
+    /// `translate` through the disk (`identity()` zero: not used). An enormous compute program
+    /// the direct translator made (`translate` says so) is kept under `rerouted_identity`, which
+    /// follows that translator's version: the HLSL path's identity does not.
+    #[cfg(test)]
+    pub(super) fn cached(
+        dir: &Path,
+        blob: &[u8],
+        stage: Stage,
+        sampler_base: u32,
+        windows: u32,
+        split: bool,
+        translate: impl FnOnce() -> Result<(Compiled, bool), String>,
+    ) -> Result<Compiled, String> {
+        cached_for(dir, blob, stage, sampler_base, windows, split, 0, translate)
+    }
+
+    pub(super) fn cached_for(
+        dir: &Path,
+        blob: &[u8],
+        stage: Stage,
+        sampler_base: u32,
+        windows: u32,
+        split: bool,
+        rt32_mask: u8,
+        translate: impl FnOnce() -> Result<(Compiled, bool), String>,
+    ) -> Result<Compiled, String> {
+        // a shader in flight at an earlier GPU hang takes the HLSL path: not the entry of its
+        // bytes that may hold their direct DXIL (`hang_fallback`)
+        let ident = if super::hang_fallback::takes_hlsl(blob, stage) { super::hang_fallback::identity(identity()) } else { identity() };
+        cached_rerouted_for(dir, ident, direct_output(), blob, stage, sampler_base, windows, split, rt32_mask, translate)
+    }
+
+    /// What the direct translator's output depends on besides the HLSL path's identity: its
+    /// version and sources, compact dispatch policy, the split target, the per-lane form (`direct_compute`).
+    fn direct_output() -> u64 {
+        static D: OnceLock<u64> = OnceLock::new();
+        *D.get_or_init(|| {
+            direct_output_identity(
+                crate::gpu::dxil::kernel::compact_nest_tag().as_deref(),
+                crate::gpu::dxil::kernel::dispatch_piece_limit(),
+            )
+        })
+    }
+
+    pub(super) fn direct_output_identity(nest_tag: Option<&str>, split_limit: usize) -> u64 {
+        let id = direct_version(crate::gpu::dxil::kernel::TRANSLATOR_VERSION, env!("XCL_DIRECT_DXIL_SOURCE_ID"));
+        let id = match crate::gpu::dxil::kernel::compact_mode() {
+            Some(on) => identity_for(&id.to_string(), if on { "xcl-direct-compact-1" } else { "xcl-direct-compact-0" }),
+            None => id,
+        };
+        let id = match nest_tag {
+            Some(tag) => identity_for(&id.to_string(), tag),
+            None => id,
+        };
+        let id = identity_for(&id.to_string(), &format!("dispatch-split-{split_limit}"));
+        let id = match crate::gpu::dxil::kernel::loop_guard_tag() {
+            Some(tag) => identity_for(&id.to_string(), &tag),
+            None => id,
+        };
+        let id = if crate::gpu::dxil::kernel::native_wave32_wanted() { id } else { identity_for(&id.to_string(), "xcl-native-wave32-0") };
+        let id = spin_identity(id);
+        if crate::gpu::recomp::lower_dxil::enabled() {
+            identity_for(&id.to_string(), concat!("xcl-per-lane-", env!("XCL_PER_LANE_SOURCE_ID")))
+        } else {
+            id
+        }
+    }
+
+    /// `id` for the spin bound `XCL_WAVE64_SPIN_LOG2` sets and the bounded mesh barrier
+    /// `XCL_NATIVE_BARRIER=0` keeps (`recomp::emit::spin_log2`, `native_barrier_ok`): unchanged
+    /// with neither set.
+    pub(super) fn spin_identity(id: u64) -> u64 {
+        let tags = crate::gpu::recomp::emit::spin_switch_tags();
+        spin_identity_for(id, crate::gpu::recomp::emit::spin_log2_env(), crate::gpu::recomp::emit::native_barrier_wanted(), &tags)
+    }
+
+    /// `tags`: the other spin switches that are not as by default (`emit::spin_switch_tags`),
+    /// each a part of the identity.
+    pub(super) fn spin_identity_for(id: u64, spin_log2: Option<u32>, native_barrier: bool, tags: &[&str]) -> u64 {
+        let id = match spin_log2 {
+            Some(n) => identity_for(&id.to_string(), &format!("xcl-x-spin-{n}")),
+            None => id,
+        };
+        let id = if native_barrier { id } else { identity_for(&id.to_string(), "xcl-native-barrier-0") };
+        tags.iter().fold(id, |id, tag| identity_for(&id.to_string(), tag))
+    }
+
+    /// The identity of `ident`'s entries the direct translator (`direct`: `direct_output`) made
+    /// in its place (`pso::enormous`).
+    pub(super) fn rerouted_identity(ident: u64, direct: u64) -> u64 {
+        identity_for(&format!("{ident:016x}"), &format!("xcl-enormous-direct-{direct:016x}"))
+    }
+
+    #[cfg(test)]
+    pub(super) fn cached_rerouted(
+        dir: &Path,
+        ident: u64,
+        direct: u64,
+        blob: &[u8],
+        stage: Stage,
+        sampler_base: u32,
+        windows: u32,
+        split: bool,
+        translate: impl FnOnce() -> Result<(Compiled, bool), String>,
+    ) -> Result<Compiled, String> {
+        cached_rerouted_for(dir, ident, direct, blob, stage, sampler_base, windows, split, 0, translate)
+    }
+
+    pub(super) fn cached_rerouted_for(
+        dir: &Path,
+        ident: u64,
+        direct: u64,
+        blob: &[u8],
+        stage: Stage,
+        sampler_base: u32,
+        windows: u32,
+        split: bool,
+        rt32_mask: u8,
+        translate: impl FnOnce() -> Result<(Compiled, bool), String>,
+    ) -> Result<Compiled, String> {
+        use crate::hle::d3d12x::pso_async::{note_shader_from, ShaderFrom};
+        if ident == 0 {
+            note_shader_from(ShaderFrom::Translated);
+            return translate().map(|(c, _)| c);
+        }
+        let rerouted = rerouted_identity(ident, direct);
+        for id in [ident, rerouted] {
+            if let Some(c) = load_in(&file_for(dir, id, blob, stage, sampler_base, windows, split, rt32_mask), id, blob) {
+                super::dxc::note_memory_hit();
+                note_shader_from(ShaderFrom::Disk);
+                if stage == Stage::Compute {
+                    super::note_compute_path(
+                        blob,
+                        match (id == rerouted, Backend::current()) {
+                            (true, _) => "direct DXIL (its HLSL is enormous), from the translated cache",
+                            (false, Backend::Hlsl) => "HLSL, from the translated cache",
+                            (false, _) if super::hang_fallback::takes_hlsl(blob, stage) => "HLSL (XCL_HANG_FALLBACK), from the translated cache",
+                            (false, _) => "direct DXIL or its HLSL fallback (XCL_DIRECT_DXIL), from the translated cache",
+                        },
+                    );
+                }
+                return Ok(c);
+            }
+        }
+        let err_path = file_for(dir, rerouted, blob, stage, sampler_base, windows, split, rt32_mask).with_extension("err");
+        if let Some(reason) = load_err_in(&err_path, rerouted, blob) {
+            return Err(reason);
+        }
+        note_shader_from(ShaderFrom::Translated);
+        match translate() {
+            Ok((c, direct)) => {
+                if err_path.is_file() {
+                    let _stall = crate::stall::span(crate::stall::StallKind::CacheIo);
+                    let _ = std::fs::remove_file(&err_path);
+                }
+                let id = if direct { rerouted } else { ident };
+                store_in(&file_for(dir, id, blob, stage, sampler_base, windows, split, rt32_mask), id, blob, &c);
+                Ok(c)
+            }
+            Err(reason) => {
+                if !super::dxc::cached_only_missed() && is_cacheable_error(&reason) {
+                    store_err_in(&err_path, rerouted, blob, &reason);
+                }
+                Err(reason)
+            }
+        }
+    }
+}
+
+/// A compute program whose HLSL DXC would compile unoptimised (`dxc::UNOPTIMISED_ABOVE`)
+/// goes to the direct DXIL translator. A retail title's fully unrolled probe pass (88 863
+/// instructions): 30 MB of HLSL, 29 MB of DXIL at -O0 (14.7 MB at -O1 after 10 min of DXC),
+/// which the NVIDIA driver did not finish compiling at 40 GB; its direct DXIL is 4.3 MB and
+/// the driver builds it in 5 min within 6 GB.
+fn enormous(stage: Stage, hlsl_len: usize) -> bool {
+    stage == Stage::Compute && hlsl_len > dxc::UNOPTIMISED_ABOVE
+}
+
+// Changes here, in `fspx`, or in `console_translation` that alter the cached result must bump
+// `TRANSLATION_GLUE_REVISION` in build.rs; cache serialization changes need not bump it.
+/// The program's DXIL, and whether it is an `enormous` one the direct translator made (its
+/// disk cache entry then follows that translator's version: `translated::cached`).
+fn compile_console_shader(blob: &[u8], stage: Stage, sampler_base: u32, windows: u32, split_wave64: bool, rt32_mask: u8) -> Result<(Compiled, bool), String> {
+    // `XCL_DEBUG_CS_SUB` names this compute shader: the HLSL path, whatever its size
+    let cs_subs = cs_subs(blob, stage);
+    // `XCL_HANG_FALLBACK`: a shader in flight at an earlier GPU hang takes the HLSL path (an
+    // enormous compute program still goes to the direct translator below: DXC and the driver
+    // cannot build its HLSL)
+    let hang_hlsl = hang_fallback::takes_hlsl(blob, stage);
+    // `XCL_DIRECT_DXIL=1`: compute shaders through the direct DXIL translator, the HLSL path
+    // for what it cannot translate yet
+    if stage == Stage::Compute && cs_subs.is_none() && !hang_hlsl && crate::gpu::dxil::kernel::enabled() {
+        defer_direct_compute()?;
+        match direct_compute(blob, sampler_base, windows, split_wave64) {
+            Ok(c) => {
+                crate::gpu::dxil::coverage::record_translated("CS");
+                note_compute_path(blob, "direct DXIL (XCL_DIRECT_DXIL)");
+                return Ok((c, false));
+            }
+            Err(e) => direct_fallback("CS", &e),
+        }
+    }
+    // a huge compute program through the direct translator also with `XCL_DIRECT_DXIL=0`:
+    // the driver compiles its container 3 - 6x faster than DXC's (`huge_direct_min`)
+    if stage == Stage::Compute && !hang_hlsl && !crate::gpu::dxil::kernel::enabled() {
+        if let Some(min) = huge_direct_min() {
+            defer_direct_compute()?;
+            match direct_compute(blob, sampler_base, windows, split_wave64) {
+                Ok(c) if c.dxil.len() >= min => {
+                    crate::xlog_info!("[SHADER] huge compute program {:016x}: direct DXIL ({} B)", crate::gpu::shader::fnv64(blob), c.dxil.len());
+                    return Ok((c, true));
+                }
+                Ok(_) => {}
+                Err(e) => crate::xlog_info!("[SHADER] huge-program direct DXIL unavailable: {}", e.lines().next().unwrap_or("")),
+            }
+        }
+    }
+    // `XCL_DIRECT_DXIL=all`: vertex / pixel shaders too (not with the PS debug hooks below)
+    let ps_debug = stage == Stage::Pixel
+        && (debug_color(blob).is_some() || ["XCL_DEBUG_LOD0", "XCL_DEBUG_PS_SUB", "XCL_DEBUG_PS_EXPR"].iter().any(|v| std::env::var_os(v).is_some()));
+    if matches!(stage, Stage::Vertex | Stage::Pixel) && !ps_debug && !hang_hlsl && crate::gpu::dxil::kernel::enabled_graphics() {
+        if dxc::defer() {
+            return Err("DXIL not compiled yet".into());
+        }
+        match direct_graphics(blob, stage, sampler_base, windows, split_wave64, rt32_mask) {
+            Ok(c) => {
+                crate::gpu::dxil::coverage::record_translated(if stage == Stage::Vertex { "VS" } else { "PS" });
+                return Ok((c, false));
+            }
+            Err(e) => direct_fallback(if stage == Stage::Vertex { "VS" } else { "PS" }, &e),
+        }
+    }
+    let (mut t, profile) = console_translation_with(blob, stage, sampler_base, windows, split_wave64, false, rt32_mask)?;
+    if cs_subs.is_none() && enormous(stage, t.hlsl.len()) && (hang_hlsl || !crate::gpu::dxil::kernel::enabled()) {
+        if dxc::defer() {
+            return Err("DXIL not compiled yet".into());
+        }
+        match direct_compute(blob, sampler_base, windows, split_wave64) {
+            Ok(c) => {
+                crate::xlog_info!(
+                    "[SHADER] {:016x}: {} KB of HLSL would compile unoptimised – direct DXIL instead ({} KB){}",
+                    crate::gpu::shader::fnv64(blob),
+                    t.hlsl.len() >> 10,
+                    c.dxil.len() >> 10,
+                    if hang_hlsl { ", although XCL_HANG_FALLBACK lists it" } else { "" }
+                );
+                note_compute_path(blob, "direct DXIL (its HLSL is enormous)");
+                return Ok((c, true));
+            }
+            Err(e) => direct_fallback("CS", &e),
+        }
+    }
+    let mut edited = false;
+    if let Some([r, g, b]) = (stage == Stage::Pixel).then(|| debug_color(blob)).flatten() {
+        t.hlsl = t.hlsl.replacen("    return xo;\n}", &format!("    xo.t0 = float4({r:.3}, {g:.3}, {b:.3}, 1.0);\n    return xo;\n}}"), 1);
+        edited = true;
+    }
+    // `XCL_DEBUG_LOD0=hash,…`: those pixel shaders sample at LOD 0 instead of with implicit
+    // derivatives – tells derivative (helper lane) trouble apart from the rest
+    if stage == Stage::Pixel && std::env::var("XCL_DEBUG_LOD0").is_ok_and(|v| v.split(',').filter_map(|h| u64::from_str_radix(h.trim(), 16).ok()).any(|h| h == crate::gpu::shader::fnv64(blob))) {
+        t.hlsl = sample_at_lod0(&t.hlsl);
+        edited = true;
+    }
+    // `XCL_DEBUG_PS_SUB=hash:from=>to||from=>to…` (one pixel shader): every `from` in its HLSL
+    // becomes `to`
+    if let Some(v) = (stage == Stage::Pixel).then(|| std::env::var("XCL_DEBUG_PS_SUB").ok()).flatten() {
+        if let Some(subs) = debug_subs(&v, crate::gpu::shader::fnv64(blob)) {
+            apply_debug_subs(&mut t.hlsl, &subs, "XCL_DEBUG_PS_SUB");
+            edited = true;
+        }
+    }
+    if let Some(subs) = &cs_subs {
+        apply_debug_subs(&mut t.hlsl, subs, "XCL_DEBUG_CS_SUB");
+        edited = true;
+    }
+    // `XCL_DEBUG_PS_EXPR=hash:expression` (one pixel shader): its target 0 gets that HLSL
+    // expression, e.g. `float4(xi.a1.rgb, 1)` – an input or a register made visible
+    if let Some(expr) = (stage == Stage::Pixel).then(|| std::env::var("XCL_DEBUG_PS_EXPR").ok()).flatten().and_then(|v| {
+        let (h, e) = v.split_once(':')?;
+        (u64::from_str_radix(h.trim(), 16).ok()? == crate::gpu::shader::fnv64(blob)).then(|| e.to_string())
+    }) {
+        t.hlsl = t.hlsl.replacen("    if (!xcl_live) discard;\n    return xo;\n}", &format!("    xo.t0 = {expr};\n    return xo;\n}}"), 1);
+        edited = true;
+    }
+    let dxil = if edited {
+        dxc::compile_cached_in(&dxc::cache_dir(), &t.hlsl, "main", profile)
+    } else {
+        dxc::compile_cached(&t.hlsl, "main", profile)
+    }?.0;
+    if stage == Stage::Compute {
+        note_compute_path(blob, if cs_subs.is_some() { "HLSL, with XCL_DEBUG_CS_SUB" } else if hang_hlsl { "HLSL (XCL_HANG_FALLBACK: in flight at a GPU hang)" } else { "HLSL" });
+    }
+    Ok((Compiled { dispatch_chain: None, dxil, samplers: t.static_samplers, dispatch_remap: t.dispatch_remap }, false))
+}
+
+/// `XCL_DEBUG_PS_SUB` / `XCL_DEBUG_CS_SUB` = `hash:from=>to||from=>to…` (a dump hash, hex): the
+/// (from, to) pairs when `hash` is `wanted`; None for another shader or a value of another form.
+/// A part without `=>` is left out.
+fn debug_subs(v: &str, wanted: u64) -> Option<Vec<(String, String)>> {
+    let (h, rest) = v.split_once(':')?;
+    (u64::from_str_radix(h.trim(), 16).ok()? == wanted).then(|| rest.split("||").filter_map(|s| s.split_once("=>")).map(|(f, t)| (f.to_string(), t.to_string())).collect())
+}
+
+/// Every `from` of `subs` in `hlsl` becomes its `to`, one log line each with the occurrences.
+fn apply_debug_subs(hlsl: &mut String, subs: &[(String, String)], switch: &str) {
+    for (from, to) in subs {
+        let n = hlsl.matches(from.as_str()).count();
+        crate::xlog_info!("[SHADER] {switch}: {n} occurrence(s) of {from:?} replaced");
+        *hlsl = hlsl.replace(from.as_str(), to);
+    }
+}
+
+/// `XCL_DEBUG_CS_SUB=hash:from=>to||from=>to…` (one compute shader, by its dump hash): every
+/// `from` in its HLSL becomes `to`. That shader takes the HLSL path (not direct DXIL, however
+/// large) and none of the caches of its console bytes (`console_to_dxil_in`); other compute
+/// shaders are not changed. The pairs for `blob`, if it is the one.
+fn cs_subs(blob: &[u8], stage: Stage) -> Option<Vec<(String, String)>> {
+    static V: OnceLock<Option<String>> = OnceLock::new();
+    let v = V.get_or_init(|| std::env::var("XCL_DEBUG_CS_SUB").ok()).as_deref()?;
+    (stage == Stage::Compute).then(|| debug_subs(v, crate::gpu::shader::fnv64(blob))).flatten()
+}
+
+/// How each compute program (by dump hash) was translated last in this process (`compute_path`)
+static COMPUTE_PATHS: Mutex<Option<HashMap<u64, &'static str>>> = Mutex::new(None);
+
+fn note_compute_path(blob: &[u8], path: &'static str) {
+    COMPUTE_PATHS.lock().unwrap().get_or_insert_with(HashMap::new).insert(crate::gpu::shader::fnv64(blob), path);
+}
+
+/// The path that made the DXIL of the compute program of dump hash `hash` in this process (HLSL,
+/// direct DXIL, from the translated cache): None when it was not translated here.
+pub fn compute_path(hash: u64) -> Option<&'static str> {
+    COMPUTE_PATHS.lock().unwrap().as_ref()?.get(&hash).copied()
+}
+
+/// Every `X_T.Sample(args)` of generated HLSL as `X_T.SampleLevel(args, 0.0f)`.
+fn sample_at_lod0(hlsl: &str) -> String {
+    let mut out = String::with_capacity(hlsl.len());
+    let mut rest = hlsl;
+    while let Some(at) = rest.find("_T.Sample(") {
+        let open = at + "_T.Sample(".len();
+        out.push_str(&rest[..at]);
+        out.push_str("_T.SampleLevel(");
+        let mut depth = 1;
+        let mut end = open;
+        for (k, ch) in rest[open..].char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = open + k;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.push_str(&rest[open..end]);
+        out.push_str(", 0.0f)");
+        rest = &rest[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `XCL_DEBUG_MAGENTA=hash[:rrggbb],…` (dump hashes, hex; magenta without a colour): those
+/// pixel shaders write that opaque colour to target 0 wherever they run – where a draw lands,
+/// told apart from what it shades (a colour per shader: which one drew a pixel).
+fn debug_color(blob: &[u8]) -> Option<[f32; 3]> {
+    static S: std::sync::OnceLock<Vec<(u64, [f32; 3])>> = std::sync::OnceLock::new();
+    let wanted = S.get_or_init(|| {
+        std::env::var("XCL_DEBUG_MAGENTA")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|item| {
+                let item = item.trim();
+                let (h, c) = item.split_once(':').unwrap_or((item, "ff00ff"));
+                let c = u32::from_str_radix(c, 16).ok()?;
+                let ch = |shift: u32| ((c >> shift) & 0xFF) as f32 / 255.0;
+                Some((u64::from_str_radix(h, 16).ok()?, [ch(16), ch(8), ch(0)]))
+            })
+            .collect()
+    });
+    let h = crate::gpu::shader::fnv64(blob);
+    wanted.iter().find(|(w, _)| *w == h).map(|(_, c)| *c)
+}
+
+/// The HLSL (and its DXC profile) `console_to_dxil` compiles.
+pub fn console_to_hlsl(blob: &[u8], stage: Stage) -> Result<(String, &'static str), String> {
+    console_translation(blob, stage, 0, mem_windows(), false, false).map(|(t, p)| (t.hlsl, p))
+}
+
+/// Upper entry cap for `ShaderCache` (the 64 MiB byte limit is the primary bound; a retail game
+/// has ~2 800 unique shaders across ~58 000 PSOs, so a 128-entry cap thrashed RAM to disk).
+const SHADER_CACHE_MAX_ENTRIES: usize = 4096;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ShaderKey {
+    hash: u64,
+    stage: Stage,
+    sampler_base: u32,
+    windows: u32,
+    split_wave64: bool,
+    rt32_mask: u8,
+    cache_dir: PathBuf,
+}
+
+struct ShaderEntry {
+    key: ShaderKey,
+    blob: Vec<u8>,
+    shader: Arc<Compiled>,
+    gen: u64,
+}
+
+impl ShaderEntry {
+    fn bytes(&self) -> usize {
+        self.blob.len()
+            + self.key.cache_dir.capacity()
+            + self.shader.dxil.capacity()
+            + self.shader.dispatch_chain.as_ref().map_or(0, |chain| chain.pieces.iter().map(Vec::capacity).sum())
+            + self.shader.samplers.capacity() * std::mem::size_of::<StaticSampler>()
+    }
+}
+
+struct ShaderCache {
+    entries: HashMap<u64, ShaderEntry>,
+    by_key: HashMap<ShaderKey, Vec<u64>>,
+    lru: VecDeque<(u64, u64)>,
+    next_id: u64,
+    next_gen: u64,
+    bytes: usize,
+    limit: usize,
+}
+
+impl ShaderCache {
+    fn new(limit: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            by_key: HashMap::new(),
+            lru: VecDeque::new(),
+            next_id: 0,
+            next_gen: 0,
+            bytes: 0,
+            limit,
+        }
+    }
+
+    fn compact_lru(&mut self) {
+        if self.lru.len() > self.entries.len().max(64) * 4 {
+            self.lru.retain(|&(id, gen)| self.entries.get(&id).is_some_and(|e| e.gen == gen));
+        }
+    }
+
+    fn evict_one(&mut self) -> bool {
+        while let Some((id, gen)) = self.lru.pop_front() {
+            if self.entries.get(&id).is_some_and(|e| e.gen == gen) {
+                if let Some(old) = self.entries.remove(&id) {
+                    self.bytes -= old.bytes();
+                    if let Some(ids) = self.by_key.get_mut(&old.key) {
+                        ids.retain(|&x| x != id);
+                        if ids.is_empty() {
+                            self.by_key.remove(&old.key);
+                        }
+                    }
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn get(&mut self, key: &ShaderKey, blob: &[u8]) -> Option<Arc<Compiled>> {
+        let id = self
+            .by_key
+            .get(key)?
+            .iter()
+            .copied()
+            .find(|id| self.entries.get(id).is_some_and(|e| e.blob == blob))?;
+        self.next_gen += 1;
+        let gen = self.next_gen;
+        let shader = {
+            let entry = self.entries.get_mut(&id)?;
+            entry.gen = gen;
+            entry.shader.clone()
+        };
+        self.lru.push_back((id, gen));
+        self.compact_lru();
+        Some(shader)
+    }
+
+    fn insert(&mut self, key: ShaderKey, blob: &[u8], shader: Arc<Compiled>) {
+        if let Some(ids) = self.by_key.get(&key) {
+            if ids.iter().any(|id| self.entries.get(id).is_some_and(|e| e.blob == blob)) {
+                return;
+            }
+        }
+        let bytes = blob.len()
+            + key.cache_dir.capacity()
+            + shader.dxil.capacity()
+            + shader.dispatch_chain.as_ref().map_or(0, |chain| chain.pieces.iter().map(Vec::capacity).sum())
+            + shader.samplers.capacity() * std::mem::size_of::<StaticSampler>();
+        if bytes > self.limit {
+            return;
+        }
+        while self.bytes + bytes > self.limit || self.entries.len() >= SHADER_CACHE_MAX_ENTRIES {
+            if !self.evict_one() {
+                break;
+            }
+        }
+        self.next_id += 1;
+        self.next_gen += 1;
+        let (id, gen) = (self.next_id, self.next_gen);
+        self.by_key.entry(key.clone()).or_default().push(id);
+        self.entries.insert(
+            id,
+            ShaderEntry {
+                key,
+                blob: blob.to_vec(),
+                shader,
+                gen,
+            },
+        );
+        self.lru.push_back((id, gen));
+        self.bytes += bytes;
+    }
+}
+
+/// Per-`ShaderKey` in-flight mutex so concurrent PSO workers requesting the same shader coalesce
+/// into a single translation/compilation instead of translating the same program N times in parallel.
+fn shader_flight(key: ShaderKey) -> Arc<dxc::Flight> {
+    static FLIGHTS: OnceLock<Mutex<HashMap<ShaderKey, Weak<dxc::Flight>>>> = OnceLock::new();
+    let mut flights = FLIGHTS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
+    flights.retain(|_, v| v.strong_count() != 0);
+    if let Some(flight) = flights.get(&key).and_then(Weak::upgrade) {
+        return flight;
+    }
+    let flight = Arc::new(dxc::Flight::default());
+    flights.insert(key, Arc::downgrade(&flight));
+    flight
+}
+
+fn cached_shader(
+    cache: &Mutex<ShaderCache>,
+    key: ShaderKey,
+    blob: &[u8],
+    compile_one: impl FnOnce() -> Result<Compiled, String>,
+) -> Result<Arc<Compiled>, String> {
+    if let Some(shader) = cache.lock().unwrap().get(&key, blob) {
+        dxc::note_memory_hit();
+        crate::hle::d3d12x::pso_async::note_shader_from(crate::hle::d3d12x::pso_async::ShaderFrom::Memory);
+        return Ok(shader);
+    }
+    // Cached-only probes (non-blocking PSO creation) must never block on an in-flight worker.
+    if dxc::in_cached_only() {
+        let shader = Arc::new(compile_one()?);
+        let mut cache = cache.lock().unwrap();
+        if let Some(existing) = cache.get(&key, blob) {
+            return Ok(existing);
+        }
+        cache.insert(key, blob, shader.clone());
+        return Ok(shader);
+    }
+    let flight = shader_flight(key.clone());
+    let _guard = flight.enter();
+    if let Some(shader) = cache.lock().unwrap().get(&key, blob) {
+        dxc::note_memory_hit();
+        crate::hle::d3d12x::pso_async::note_shader_from(crate::hle::d3d12x::pso_async::ShaderFrom::Memory);
+        return Ok(shader);
+    }
+    // Keep compilation outside the cache lock.
+    let shader = Arc::new(compile_one()?);
+    let mut cache = cache.lock().unwrap();
+    if let Some(existing) = cache.get(&key, blob) {
+        return Ok(existing);
+    }
+    cache.insert(key, blob, shader.clone());
+    Ok(shader)
+}
+
+fn cache_allowed(stage: Stage, present: impl Fn(&str) -> bool) -> bool {
+    !["XCL_RECOMP_NO_STRUCTURED", "XCL_RECOMP_WHY", "XCL_X64_PRECISE_MASKS", "XCL_WAVE64_SPIN", "XCL_SAFE_BARRIER", "XCL_DXIL_NO_OPT"]
+        .iter()
+        .any(|name| present(name))
+        && (!matches!(stage, Stage::Pixel | Stage::PixelPacked)
+            || ![
+                "XCL_DEBUG_MAGENTA",
+                "XCL_DEBUG_LOD0",
+                "XCL_DEBUG_PS_SUB",
+                "XCL_DEBUG_PS_EXPR",
+            ]
+            .iter()
+            .any(|name| present(name)))
+}
+
+/// User SGPRs of a console compute shader (COMPUTE_PGM_RSRC2 in FSPX or FSSM):
+/// s0…s3 are the driver's, so what is above 4 is the root arguments its compiler passed in
+/// registers. None: not a console compute shader.
+pub fn compute_user_sgprs(blob: &[u8]) -> Option<u32> {
+    compute_interface(blob).map(|cs| cs.user_sgprs)
+}
+
+/// The dispatch ABI of a console compute program: its user SGPRs and the console's group shape
+/// (`numthreads`). None: not a console compute program.
+pub fn compute_interface(blob: &[u8]) -> Option<super::CsInterface> {
+    if let Some(f) = fspx(blob) {
+        return Some(super::CsInterface::from_rsrc2(f.threads, f.rsrc2));
+    }
+    let sh = xbox::parse(blob)?;
+    let f = sh.fssm.iter().find(|f| f.stages.first().is_some_and(|s| s.hw == 6))?;
+    match interface(blob, &sh, f)? {
+        Mode::Compute(cs) => Some(cs),
+        _ => None,
+    }
+}
+
+/// A console compute shader's thread group size, whether its program is wave64 and the bytes
+/// of its RDNA2 code (`XCL_GPU_PROFILE` names a program by them). None: not a console compute
+/// shader.
+pub fn compute_shape(blob: &[u8]) -> Option<([u32; 3], bool, usize)> {
+    if let Some(f) = fspx(blob) {
+        return Some((f.threads, super::detect_wave64(f.code), f.code.len()));
+    }
+    let sh = xbox::parse(blob)?;
+    let f = sh.fssm.iter().find(|f| f.stages.first().is_some_and(|s| s.hw == 6))?;
+    let Mode::Compute(cs) = interface(blob, &sh, f)? else { return None };
+    let p = f.programs.first()?;
+    let code = f.data.get(p.offset..p.offset + p.len)?;
+    Some((cs.threads, super::fssm_wave64(f, code), code.len()))
+}
+
+/// The HLSL and profile a console program compiles from at pipeline creation (for
+/// `xcl shaders --export-hlsl`: compile-time investigations outside a title).
+pub fn console_hlsl(blob: &[u8], stage: Stage, windows: u32, split_wave64: bool) -> Result<(String, &'static str), String> {
+    console_translation(blob, stage, 0, windows, split_wave64, false).map(|(t, p)| (t.hlsl, p))
+}
+
+pub fn console_dxil_noremap(blob: &[u8], split_wave64: bool, windows: u32) -> Result<Vec<u8>, String> {
+    let (t, profile) = console_translation(blob, Stage::Compute, 0, windows, split_wave64, true)?;
+    Ok(dxc::compile_cached(&t.hlsl, "main", profile)?.0)
+}
+
+/// Direct DXIL size from which a compute program takes the direct translator with
+/// `XCL_DIRECT_DXIL=0`. Its containers are smaller than DXC's for the same program and
+/// lack the HLSL path's per-access window `switch`es and helper inlining, so the driver
+/// compiles them much faster (RTX 4090, cold: 11.7 s -> 1.8 s, 17.0 s -> 5.9 s,
+/// 19.3 s -> 5.7 s for 107 - 264 KB containers). `XCL_DIRECT_HUGE=0` keeps every program on
+/// the HLSL path, `XCL_DIRECT_HUGE=<KiB>` moves the threshold.
+pub const HUGE_DIRECT_MIN_DEFAULT: usize = 64 << 10;
+
+/// Inside a cached-only probe (`dxc::cached_only`, the non-blocking PSO path): a compute
+/// program bound for the direct translator is not translated there – the translation caches
+/// were already checked – but reported as not compiled yet (`dxc::defer` marks the miss), so
+/// the probe hands out the stand-in and the build happens in the background. Without this a
+/// cold direct translation of a huge program would run synchronously on the title's thread.
+fn defer_direct_compute() -> Result<(), String> {
+    if dxc::defer() {
+        return Err("DXIL not compiled yet".into());
+    }
+    Ok(())
+}
+
+pub fn huge_direct_min() -> Option<usize> {
+    static V: OnceLock<Option<usize>> = OnceLock::new();
+    *V.get_or_init(|| huge_direct_min_from(std::env::var("XCL_DIRECT_HUGE").ok().as_deref()))
+}
+
+fn huge_direct_min_from(v: Option<&str>) -> Option<usize> {
+    match v.map(str::trim) {
+        None | Some("") | Some("1") => Some(HUGE_DIRECT_MIN_DEFAULT),
+        Some("0") => None,
+        Some(kib) => Some(kib.parse::<usize>().map_or(HUGE_DIRECT_MIN_DEFAULT, |k| k.max(1) << 10)),
+    }
+}
+
+/// A direct DXIL translation that fell back to the HLSL path: one structured log line
+/// (`stage=… reason=…`, the reason with operands stripped) and the live summary counter
+/// (`XCL_DIRECT_DXIL_STATS=1`, `gpu::dxil::coverage`).
+fn direct_fallback(stage: &str, err: &str) {
+    let reason = crate::gpu::dxil::coverage::record_fallback(stage, err);
+    crate::xlog_info!("[SHADER] direct DXIL fallback stage={stage} reason=\"{reason}\" detail=\"{}\" – HLSL path", err.lines().next().unwrap_or(""));
+}
+
+/// Whether the program takes an address in its code region for something else than a far jump
+/// (`rdna2::resolve_far_jumps`): an `s_getpc_b64` the compiler emits to reach the constant
+/// data after the program.
+fn takes_code_address(code: &[u8]) -> bool {
+    let mut insts = Vec::new();
+    let mut off = 0usize;
+    while off + 4 <= code.len() {
+        let Ok(d) = crate::gpu::rdna2::decode(&code[off..], off as u64) else { return false };
+        off += d.len;
+        insts.push(d);
+    }
+    crate::gpu::rdna2::resolve_far_jumps(&mut insts);
+    (0..insts.len()).any(|i| insts[i].inst.name == "S_GETPC_B64" && !insts.get(i + 3).is_some_and(|s| s.far_target.is_some()))
+}
+
+/// A console compute shader through the direct DXIL translator (`gpu::dxil::kernel`).
+/// FSPX (driver) containers are left to the HLSL path.
+pub(crate) fn direct_compute(blob: &[u8], sampler_base: u32, windows: u32, split_wave64: bool) -> Result<Compiled, String> {
+    let sh = xbox::parse(blob).ok_or("not a console shader container")?;
+    let f = sh.fssm.iter().find(|f| f.stages.first().is_some_and(|s| s.hw == 6)).ok_or("no hardware CS variant")?;
+    let Some(Mode::Compute(cs)) = interface(blob, &sh, f) else { return Err("not a compute interface".into()) };
+    let p = f.programs.first().ok_or("FSSM without a program")?;
+    let code = &f.data[p.offset..p.offset + p.len];
+    // the constant data the program reads from its own code region (`Options::rodata`)
+    let rodata = f.rodata(p);
+    let wave64 = super::fssm_wave64(f, code);
+    let o = crate::gpu::dxil::kernel::KernelOptions { wave64, split: wave64 && split_wave64, mem_windows: windows, sampler_base };
+    // `XCL_PER_LANE=1`: the per-lane form first, #1426's per-instruction form where it refuses
+    // (and for a program that reads constant data in its code: the per-lane form has no table)
+    if super::lower_dxil::enabled() && !(!rodata.is_empty() && takes_code_address(code)) {
+        match super::lower_dxil::compute_with(code, &cs, o) {
+            Ok(k) => {
+                crate::gpu::dxil::coverage::record_translated("CS per-lane");
+                dump_direct(blob, &k.dxil);
+                return Ok(Compiled { dispatch_chain: None, dxil: k.dxil, samplers: k.static_samplers, dispatch_remap: None });
+            }
+            Err(e) => {
+                let reason = crate::gpu::dxil::coverage::record_fallback("CS per-lane", &e);
+                crate::xlog_info!("[SHADER] per-lane fallback reason=\"{reason}\" detail=\"{}\" – per-instruction form", e.lines().next().unwrap_or(""));
+            }
+        }
+    }
+    let k = crate::gpu::dxil::kernel::translate_compute_rodata(code, o, &cs, &rodata)?;
+    dump_direct(blob, &k.dxil);
+    Ok(Compiled { dispatch_chain: k.dispatch_chain, dxil: k.dxil, samplers: k.static_samplers, dispatch_remap: None })
+}
+
+/// `XCL_DXIL_DUMP=<hash>[,<hash>…]` (`[SHADER]` hashes, or `all`): writes the direct path's
+/// DXIL to `%TEMP%\xcl-dxil-dump\<hash>.dxil` (with `XCL_TRANSLATED_CACHE=0`, so cached
+/// translations are redone).
+fn dump_direct(blob: &[u8], dxil: &[u8]) {
+    let Ok(want) = std::env::var("XCL_DXIL_DUMP") else { return };
+    let h = crate::gpu::shader::fnv64(blob);
+    if want == "all" || want.split(',').filter_map(|v| u64::from_str_radix(v.trim(), 16).ok()).any(|v| v == h) {
+        let dir = std::env::temp_dir().join("xcl-dxil-dump");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join(format!("{h:016x}.dxil"));
+        match std::fs::write(&path, dxil) {
+            Ok(()) => crate::xlog_info!("[SHADER] direct DXIL of {h:016x} ({} B) written to {}", dxil.len(), path.display()),
+            Err(e) => crate::xlog_warn!("[SHADER] XCL_DXIL_DUMP {}: {e}", path.display()),
+        }
+    }
+}
+
+/// A console vertex / pixel shader through the direct DXIL translator.
+fn direct_graphics(blob: &[u8], stage: Stage, sampler_base: u32, windows: u32, split_wave64: bool, rt32_mask: u8) -> Result<Compiled, String> {
+    let sh = xbox::parse(blob).ok_or("not a console shader container")?;
+    let want = if stage == Stage::Vertex { 4 } else { 5 };
+    let f = sh.fssm.iter().find(|f| f.stages.first().is_some_and(|s| s.hw == want)).ok_or("no hardware variant")?;
+    let mode = interface(blob, &sh, f).ok_or("unknown shader interface")?;
+    let p = f.programs.first().ok_or("FSSM without a program")?;
+    let code = &f.data[p.offset..p.offset + p.len];
+    let wave64 = super::fssm_wave64(f, code);
+    let o = crate::gpu::dxil::kernel::KernelOptions { wave64, split: wave64 && split_wave64, mem_windows: windows, sampler_base };
+    let entry = match (&mode, stage) {
+        (Mode::Vertex(vs), Stage::Vertex) => crate::gpu::dxil::kernel::Entry::Vertex(vs.clone()),
+        (Mode::Pixel(ps), Stage::Pixel) => crate::gpu::dxil::kernel::Entry::Pixel(ps.clone()),
+        (Mode::Pixel(ps), Stage::PixelPacked) => crate::gpu::dxil::kernel::Entry::PixelPacked(ps.clone()),
+        _ => return Err("the shader stage does not match its slot in the PSO".into()),
+    };
+    let k = crate::gpu::dxil::kernel::translate_entry_rodata_rt32(
+        code,
+        o,
+        entry,
+        &f.rodata(p),
+        if matches!(stage, Stage::Pixel | Stage::PixelPacked) { rt32_mask } else { 0 },
+    )?;
+    dump_direct(blob, &k.dxil);
+    Ok(Compiled { dispatch_chain: None, dxil: k.dxil, samplers: k.static_samplers, dispatch_remap: None })
+}
+
+pub(crate) fn console_translation(blob: &[u8], stage: Stage, sampler_base: u32, windows: u32, split_wave64: bool, no_remap: bool) -> Result<(super::Translation, &'static str), String> {
+    console_translation_with(blob, stage, sampler_base, windows, split_wave64, no_remap, 0)
+}
+
+pub(crate) fn console_translation_with(blob: &[u8], stage: Stage, sampler_base: u32, windows: u32, split_wave64: bool, no_remap: bool, rt32_mask: u8) -> Result<(super::Translation, &'static str), String> {
+    if let Some(f) = fspx(blob) {
+        if stage != Stage::Compute {
+            return Err("an FSPX (driver) container in a graphics slot".into());
+        }
+        let cs = super::CsInterface::from_rsrc2(f.threads, f.rsrc2);
+        let t = translate(f.code, &Options { mode: Mode::Compute(cs), wave64: super::detect_wave64(f.code), split_wave64, static_sampler_base: sampler_base, mem_windows: windows, no_remap, ..Default::default() })?;
+        if !t.complete() {
+            let missing: Vec<&String> = t.unsupported.keys().collect();
+            return Err(format!("incomplete translation, missing: {missing:?}"));
+        }
+        return Ok((t, "cs_6_6"));
+    }
+    let sh = xbox::parse(blob).ok_or("not a console shader container")?;
+    // the hardware variant for this pipeline slot: VS (not the ES variant used with GS), PS
+    let want = match stage {
+        Stage::Vertex => 4,
+        Stage::Pixel | Stage::PixelPacked => 5,
+        Stage::Compute => 6,
+        Stage::Mesh => return Err("mesh shaders go through console_mesh".into()),
+        Stage::NativeMesh => return Err("native mesh shaders go through console_native_mesh".into()),
+        Stage::Geometry => return Err("geometry shaders go through console_geometry".into()),
+    };
+    let f = sh
+        .fssm
+        .iter()
+        .find(|f| f.stages.first().is_some_and(|s| s.hw == want))
+        .ok_or_else(|| format!("no hardware variant {}", xbox::hw_stage_name(want)))?;
+    let mode = interface(blob, &sh, f).ok_or("unknown shader interface")?;
+    let profile = match (&mode, stage) {
+        (Mode::Vertex(_), Stage::Vertex) => "vs_6_6",
+        (Mode::Pixel(_), Stage::Pixel) => "ps_6_6",
+        (Mode::Compute(_), Stage::Compute) => "cs_6_6",
+        _ => return Err("the shader stage does not match its slot in the PSO".into()),
+    };
+    let p = f.programs.first().ok_or("FSSM without a program")?;
+    let code = &f.data[p.offset..p.offset + p.len];
+    let t = translate(code, &Options { mode, wave64: super::fssm_wave64(f, code), split_wave64, static_sampler_base: sampler_base, mem_windows: windows, rodata: f.rodata(p), no_remap, ps_rt32_mask: rt32_mask, ..Default::default() })?;
+    if !t.complete() {
+        let missing: Vec<&String> = t.unsupported.keys().collect();
+        return Err(format!("incomplete translation, missing: {missing:?}"));
+    }
+    Ok((t, profile))
+}
+
+/// A console geometry stage as XCL runs it, in two passes: the console program as a compute
+/// shader writes one record per thread group (vertices + primitives, `record`) into `res`,
+/// then a pass-through mesh shader rasterises the records with the pixel shader.
+pub struct TwoPass {
+    /// compute pass (cs_6_6 DXIL)
+    pub cs: Vec<u8>,
+    /// pass-through mesh shader (ms_6_6 DXIL)
+    pub ms: Vec<u8>,
+    pub record: super::MsInterface,
+    /// mesh groups of the pass-through per record (> 1: the record is over D3D12's mesh
+    /// output limit and goes out in runs of triangles)
+    pub mesh_groups_per_record: u32,
+    /// static samplers of the compute pass
+    pub samplers: Vec<StaticSampler>,
+    /// the compute pass cut into a dispatch chain (`dxil::kernel`), as a compute program's
+    pub cs_chain: Option<std::sync::Arc<crate::gpu::dxil::kernel::DispatchChain>>,
+}
+
+fn finish_two_pass_compiled(cs: Compiled, record: super::MsInterface, ps: Option<&[u8]>) -> Result<TwoPass, String> {
+    let ps_inputs = ps.map(|p| crate::gpu::dxbc::signatures(p).0);
+    let ms = dxc::compile_cached(&super::emit::mesh_passthrough_for(&record, ps_inputs.as_deref()), "main", "ms_6_6")?.0;
+    let mesh_groups_per_record = super::emit::passthrough_split(&record, super::emit::passthrough_elements(&record, ps_inputs.as_deref()));
+    Ok(TwoPass { cs: cs.dxil, ms, record, mesh_groups_per_record, samplers: cs.samplers, cs_chain: cs.dispatch_chain })
+}
+
+fn compile_console_mesh(
+    blob: &[u8],
+    code: &[u8],
+    rodata: Vec<(u32, Vec<u32>)>,
+    ms: &super::MsInterface,
+    wave64: bool,
+    windows: u32,
+    split_wave64: bool,
+) -> Result<Compiled, String> {
+    // `XCL_DIRECT_DXIL=1`: the compute pass through the direct DXIL translator (HLSL fallback)
+    if crate::gpu::dxil::kernel::enabled() {
+        if dxc::defer() {
+            return Err("DXIL not compiled yet".into());
+        }
+        let o = crate::gpu::dxil::kernel::KernelOptions {
+            wave64,
+            split: wave64 && split_wave64,
+            mem_windows: windows,
+            sampler_base: 0,
+        };
+        match crate::gpu::dxil::kernel::translate_entry_rodata(code, o, crate::gpu::dxil::kernel::Entry::Mesh(ms.clone()), &rodata) {
+            Ok(k) => {
+                crate::gpu::dxil::coverage::record_translated("MS");
+                dump_direct(blob, &k.dxil);
+                return Ok(Compiled { dispatch_chain: k.dispatch_chain, dxil: k.dxil, samplers: k.static_samplers, dispatch_remap: None });
+            }
+            Err(e) => direct_fallback("MS", &e),
+        }
+    }
+    let t = translate(code, &Options { mode: Mode::Mesh(ms.clone()), wave64, split_wave64, mem_windows: windows, rodata, ..Default::default() })?;
+    if !t.complete() {
+        let missing: Vec<&String> = t.unsupported.keys().collect();
+        return Err(format!("incomplete translation, missing: {missing:?}"));
+    }
+    let dxil = dxc::compile_cached(&t.hlsl, "main", "cs_6_6")?.0;
+    Ok(Compiled { dispatch_chain: None, dxil, samplers: t.static_samplers, dispatch_remap: None })
+}
+
+fn console_mesh_cs_with(
+    blob: &[u8],
+    split_wave64: bool,
+    windows: u32,
+    cache_dir: &std::path::Path,
+    cache: &Mutex<ShaderCache>,
+    compile: impl FnOnce(&[u8], Vec<(u32, Vec<u32>)>, &super::MsInterface, bool) -> Result<Compiled, String>,
+) -> Result<(Compiled, super::MsInterface), String> {
+    let sh = xbox::parse(blob).ok_or("not a console shader container")?;
+    let f = sh.fssm.iter().find(|f| f.stages.first().is_some_and(|s| s.hw == 7)).ok_or("no NGG hardware variant")?;
+    let mode = interface(blob, &sh, f).ok_or("unknown MS interface (e.g. lines / points)")?;
+    let Mode::Mesh(ms) = &mode else { return Err("the container is not an MS".into()) };
+    let record = ms.clone();
+    let p = f.programs.first().ok_or("FSSM without a program")?;
+    let code = &f.data[p.offset..p.offset + p.len];
+    let wave64 = super::fssm_wave64(f, code);
+    let split = wave64 && split_wave64;
+    let compile_one = || compile(code, f.rodata(p), ms, wave64);
+    // Cache the mesh compute pass in RAM (`ShaderCache` + in-flight coalescing) and on disk
+    // (`translated/v2`, namespaced by backend) across all `(MS, PS)` pipelines that share it.
+    let cs = if cache_allowed(Stage::Mesh, |name| std::env::var_os(name).is_some()) {
+        let key = ShaderKey {
+            hash: crate::gpu::shader::fnv64(blob),
+            stage: Stage::Mesh,
+            sampler_base: 0,
+            windows,
+            split_wave64: split,
+            rt32_mask: 0,
+            cache_dir: cache_dir.to_path_buf(),
+        };
+        let from_disk = || translated::cached_for(cache_dir, blob, Stage::Mesh, 0, windows, split, 0, || compile_one().map(|c| (c, false)));
+        cached_shader(cache, key, blob, from_disk)?.as_ref().clone()
+    } else {
+        compile_one()?
+    };
+    Ok((cs, record))
+}
+
+fn console_mesh_with(
+    blob: &[u8],
+    ps: Option<&[u8]>,
+    split_wave64: bool,
+    windows: u32,
+    cache_dir: &std::path::Path,
+    cache: &Mutex<ShaderCache>,
+    compile: impl FnOnce(&[u8], Vec<(u32, Vec<u32>)>, &super::MsInterface, bool) -> Result<Compiled, String>,
+) -> Result<TwoPass, String> {
+    let (cs, record) = console_mesh_cs_with(blob, split_wave64, windows, cache_dir, cache, compile)?;
+    finish_two_pass_compiled(cs, record, ps)
+}
+
+/// The compute producer pass of a console MS container (independent of linked PS and fixed state),
+/// translated and cached under the exact same key `console_mesh` uses at runtime.
+pub fn console_mesh_cs_in(blob: &[u8], split_wave64: bool, windows: u32) -> Result<Compiled, String> {
+    let windows = windows_for_stage(windows, Stage::Mesh);
+    let dir = dxc::cache_dir();
+    console_mesh_cs_with(blob, split_wave64, windows, &dir, shader_cache(), |code, rodata, ms, wave64| {
+        compile_console_mesh(blob, code, rodata, ms, wave64, windows, split_wave64)
+    })
+    .map(|(cs, _)| cs)
+}
+
+/// The mesh-shader (NGG) program of a console MS container; the pass-through carries what
+/// the pixel shader `ps` (its container: console or PC) reads.
+pub fn console_mesh(blob: &[u8], ps: Option<&[u8]>, split_wave64: bool) -> Result<TwoPass, String> {
+    let windows = windows_for_stage(mem_windows(), Stage::Mesh);
+    let dir = dxc::cache_dir();
+    console_mesh_with(blob, ps, split_wave64, windows, &dir, shader_cache(), |code, rodata, ms, wave64| {
+        compile_console_mesh(blob, code, rodata, ms, wave64, windows, split_wave64)
+    })
+}
+
+/// Whether a console mesh shader container's NGG variant runs in wave64 mode.
+pub(crate) fn console_ms_is_wave64(blob: &[u8]) -> Option<bool> {
+    let sh = xbox::parse(blob)?;
+    let f = sh.fssm.iter().find(|f| f.stages.first().is_some_and(|s| s.hw == 7))?;
+    let p = f.programs.first()?;
+    let code = &f.data[p.offset..p.offset + p.len];
+    Some(super::fssm_wave64(f, code))
+}
+
+/// Cache key bytes for a 1-pass native `ms_6_6` shader: length-prefixed MS container plus the
+/// canonical linked PS `ISG1` signature (which determines output pruning and `SV_PrimitiveID`)
+/// and the `pack_ps_inputs` flag. Two PS containers with identical `ISG1` share one cache entry.
+fn native_mesh_key_blob(blob: &[u8], ps_inputs: Option<&[crate::gpu::dxbc::SigElement]>, pack_ps_inputs: bool) -> Vec<u8> {
+    let mut b = Vec::with_capacity(10 + blob.len() + ps_inputs.map_or(0, |ins| 4 + ins.len() * 44));
+    b.extend_from_slice(&(blob.len() as u64).to_le_bytes());
+    b.extend_from_slice(blob);
+    b.push(u8::from(pack_ps_inputs));
+    match ps_inputs {
+        None => b.push(0),
+        Some(ins) => {
+            b.push(1);
+            b.extend_from_slice(&(ins.len() as u32).to_le_bytes());
+            for e in ins {
+                b.extend_from_slice(&(e.name.len() as u32).to_le_bytes());
+                b.extend_from_slice(e.name.as_bytes());
+                for w in [e.index, e.system_value, e.component_type, e.register, e.mask as u32, e.rw_mask as u32, e.stream] {
+                    b.extend_from_slice(&w.to_le_bytes());
+                }
+            }
+        }
+    }
+    b
+}
+
+#[allow(clippy::too_many_arguments)]
+fn console_native_mesh_with_packing(
+    blob: &[u8],
+    ps: Option<&[u8]>,
+    sampler_base: u32,
+    windows: u32,
+    pack_ps_inputs: bool,
+    cache_dir: &std::path::Path,
+    cache: &Mutex<ShaderCache>,
+    compile: impl FnOnce(&[u8], Vec<(u32, Vec<u32>)>, &super::MsInterface, Option<&[crate::gpu::dxbc::SigElement]>) -> Result<Compiled, String>,
+) -> Result<Compiled, String> {
+    let sh = xbox::parse(blob).ok_or("not a console shader container")?;
+    let f = sh.fssm.iter().find(|f| f.stages.first().is_some_and(|s| s.hw == 7)).ok_or("no NGG variant")?;
+    let Mode::Mesh(ms) = interface(blob, &sh, f).ok_or("unknown mesh interface")? else { return Err("not MS".into()) };
+    let p = f.programs.first().ok_or("no program")?;
+    let code = &f.data[p.offset..p.offset + p.len];
+    if !super::fssm_wave64(f, code) {
+        return Err("native MS requires wave64".into());
+    }
+    let ps_inputs = ps.map(|b| crate::gpu::dxbc::signatures(b).0);
+    let compile_one = || compile(code, f.rodata(p), &ms, ps_inputs.as_deref());
+    // Cache in RAM (`ShaderCache` + in-flight coalescing) and on disk (`translated/v2`, keyed by
+    // direct-DXIL source identity via `rerouted = true`) under `Stage::NativeMesh`.
+    if cache_allowed(Stage::NativeMesh, |name| std::env::var_os(name).is_some()) {
+        let key_blob = native_mesh_key_blob(blob, ps_inputs.as_deref(), pack_ps_inputs);
+        let key = ShaderKey {
+            hash: crate::gpu::shader::fnv64(&key_blob),
+            stage: Stage::NativeMesh,
+            sampler_base,
+            windows,
+            split_wave64: true,
+            rt32_mask: 0,
+            cache_dir: cache_dir.to_path_buf(),
+        };
+        let from_disk = || translated::cached_for(cache_dir, &key_blob, Stage::NativeMesh, sampler_base, windows, true, 0, || compile_one().map(|c| (c, true)));
+        Ok(cached_shader(cache, key, &key_blob, from_disk)?.as_ref().clone())
+    } else {
+        compile_one()
+    }
+}
+
+/// 1-pass native Wave64 `ms_6_6` directly via RDNA2 -> DXIL (zero HLSL, zero DXC), with
+/// explicit PS signature packing (`pack_ps_inputs = true` when linked against Direct-DXIL
+/// `Stage::PixelPacked`, `false` when linked against an unpacked PS).
+pub fn console_native_mesh_packed(blob: &[u8], ps: Option<&[u8]>, sampler_base: u32, pack_ps_inputs: bool) -> Result<Compiled, String> {
+    let windows = windows_for_stage(mem_windows(), Stage::NativeMesh);
+    let dir = dxc::cache_dir();
+    console_native_mesh_with_packing(blob, ps, sampler_base, windows, pack_ps_inputs, &dir, shader_cache(), |code, rodata, ms, ps_inputs| {
+        let o = crate::gpu::dxil::kernel::KernelOptions {
+            wave64: true,
+            split: true,
+            mem_windows: windows,
+            sampler_base,
+        };
+        let k = crate::gpu::dxil::native_mesh::translate_with_packing(code, o, ms, &rodata, ps_inputs, pack_ps_inputs)?;
+        Ok(Compiled { dxil: k.dxil, samplers: k.static_samplers, dispatch_chain: None, dispatch_remap: None })
+    })
+}
+
+pub(crate) fn console_native_mesh(blob: &[u8]) -> Result<Vec<u8>, String> {
+    let sh = xbox::parse(blob).ok_or("not a console shader container")?;
+    let f = sh.fssm.iter().find(|f| f.stages.first().is_some_and(|s| s.hw == 7)).ok_or("no NGG hardware variant")?;
+    let mode = interface(blob, &sh, f).ok_or("unknown mesh interface")?;
+    let p = f.programs.first().ok_or("FSSM without a program")?;
+    let code = &f.data[p.offset..p.offset + p.len];
+    let t = super::translate_native_mesh(code, &Options {
+        mode, wave64: super::fssm_wave64(f, code), rodata: f.rodata(p),
+        mem_windows: windows_for_stage(mem_windows(), Stage::Mesh), ..Default::default()
+    })?;
+    if !t.complete() || !t.static_samplers.is_empty() {
+        return Err("native mesh translation or sampler layout unsupported".into());
+    }
+    Ok(dxc::compile_cached(&t.hlsl, "main", "ms_6_6")?.0)
+}
+
+/// Whether the adapter runs only 32-lane waves (its wave range lacks 64): wave64 compute,
+/// mesh and geometry programs then need the split form.
+pub fn wave32_only(wave_min: u32, wave_max: u32) -> bool {
+    !(wave_min <= 64 && wave_max >= 64)
+}
+
+/// `XCL_SPLIT_WAVE64=1`: the split wave64 form also where the GPU has 64-lane waves – to check
+/// the path of GPUs with 32-lane waves only (NVIDIA) on an RDNA GPU, which runs both sizes.
+pub fn split_wave64_forced() -> bool {
+    std::env::var("XCL_SPLIT_WAVE64").is_ok_and(|v| v == "1")
+}
+
+/// Whether a wave64 VS / PS can run in 32-lane waves on the adapter: D3D12 has no `WaveSize`
+/// for graphics shaders, so the driver picks, and one whose range includes 32 may pick 32 –
+/// an RDNA2 driver (RX 6600 XT, issue #42) runs pixel shaders in waves of 32 although it
+/// reports 32–64. Such a VS / PS needs the `upper_lanes` form (`Options::split_wave64`), which
+/// checks the wave size at run time, so a driver that picks 64 lanes runs it as before.
+pub fn graphics_wave32(wave_min: u32, wave_max: u32) -> bool {
+    wave32_only(wave_min, wave_max) || wave_min <= 32
+}
+
+/// The device's wave lane range; `None` when it cannot be asked.
+fn wave_range(device: &ID3D12Device) -> Option<(u32, u32)> {
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+    unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS1,
+            &mut options as *mut _ as _,
+            std::mem::size_of_val(&options) as u32,
+        )
+    }
+    .ok()
+    .map(|_| (options.WaveLaneCountMin, options.WaveLaneCountMax))
+}
+
+pub fn wave32_only_for_device(device: &ID3D12Device) -> bool {
+    let range = wave_range(device);
+    log_wave_mode(range);
+    split_wave64_forced() || range.is_none_or(|(min, max)| wave32_only(min, max))
+}
+
+/// `graphics_wave32` for the device: the split flag for a wave64 VS / PS. Unknown: assume so.
+pub fn graphics_wave32_for_device(device: &ID3D12Device) -> bool {
+    let range = wave_range(device);
+    log_wave_mode(range);
+    split_wave64_forced() || range.is_none_or(|(min, max)| graphics_wave32(min, max))
+}
+
+/// Logs once per process which form wave64 programs get, and why: a wrong wave mode shows
+/// nothing else in the log (#1407).
+fn log_wave_mode(range: Option<(u32, u32)>) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| crate::xlog_info!("[SHADER] wave mode: {}", wave_mode_line(range, split_wave64_forced())));
+}
+
+/// The text of `log_wave_mode` for a device wave range (`None`: unknown) and `XCL_SPLIT_WAVE64=1`.
+fn wave_mode_line(range: Option<(u32, u32)>, forced: bool) -> String {
+    let why = match (forced, range) {
+        (true, _) => "XCL_SPLIT_WAVE64=1".to_string(),
+        (false, None) => "wave range unknown".to_string(),
+        (false, Some((min, max))) => format!("device waves {min}-{max}"),
+    };
+    let (split, split_graphics) = match (forced, range) {
+        (false, Some((min, max))) => (wave32_only(min, max), graphics_wave32(min, max)),
+        _ => (true, true),
+    };
+    format!(
+        "wave64 compute / mesh / geometry {}, wave64 VS / PS {} ({why})",
+        if split { "split into 32-lane halves" } else { "native wave64" },
+        if split_graphics { "with the upper-lanes form (the driver may pick 32 lanes)" } else { "as they are" },
+    )
+}
+
+/// The compute pass of a legacy GS pipeline from its program (`geometry_program`).
+fn compile_console_geometry(code: &[u8], g: super::GsInterface, split_wave64: bool, windows: u32) -> Result<Compiled, String> {
+    // `XCL_DIRECT_DXIL=1`: the compute pass through the direct DXIL translator (HLSL fallback)
+    if crate::gpu::dxil::kernel::enabled() {
+        let o = crate::gpu::dxil::kernel::KernelOptions { wave64: true, split: split_wave64, mem_windows: windows, sampler_base: 0 };
+        match crate::gpu::dxil::kernel::translate_geometry(code, o, &g) {
+            Ok(k) => {
+                crate::gpu::dxil::coverage::record_translated("GS");
+                return Ok(Compiled { dispatch_chain: None, dxil: k.dxil, samplers: k.static_samplers, dispatch_remap: None });
+            }
+            Err(e) => direct_fallback("GS", &e),
+        }
+    }
+    let t = super::translate_geometry(code, g, split_wave64, windows)?;
+    if !t.complete() {
+        let missing: Vec<&String> = t.unsupported.keys().collect();
+        return Err(format!("incomplete translation, missing: {missing:?}"));
+    }
+    let dxil = dxc::compile_cached(&t.hlsl, "main", "cs_6_6")?.0;
+    Ok(Compiled { dispatch_chain: None, dxil, samplers: t.static_samplers, dispatch_remap: None })
+}
+
+/// What a GS pipeline's compute pass is cached by: the VS container's length, the VS's bytes,
+/// then the GS's (the pass is made from both, and from nothing else of the pipeline).
+fn geometry_key_blob(vs: &[u8], gs: &[u8]) -> Vec<u8> {
+    let mut b = Vec::with_capacity(8 + vs.len() + gs.len());
+    b.extend_from_slice(&(vs.len() as u64).to_le_bytes());
+    b.extend_from_slice(vs);
+    b.extend_from_slice(gs);
+    b
+}
+
+fn console_geometry_cs_with(
+    vs: &[u8],
+    gs: &[u8],
+    split_wave64: bool,
+    windows: u32,
+    cache_dir: &std::path::Path,
+    cache: &Mutex<ShaderCache>,
+    compile: impl FnOnce(&[u8], super::GsInterface) -> Result<Compiled, String>,
+) -> Result<(Compiled, super::MsInterface), String> {
+    let (code, g) = super::geometry_program(vs, gs)?;
+    let record = g.record();
+    let compile_one = || compile(&code, g);
+    // As `console_mesh_cs_with`: in RAM (`ShaderCache`) and on disk (`translated/v2`) across all
+    // `(VS, GS, PS)` pipelines that share the pass.
+    let cs = if cache_allowed(Stage::Geometry, |name| std::env::var_os(name).is_some()) {
+        let blob = geometry_key_blob(vs, gs);
+        let key = ShaderKey {
+            hash: crate::gpu::shader::fnv64(&blob),
+            stage: Stage::Geometry,
+            sampler_base: 0,
+            windows,
+            split_wave64,
+            rt32_mask: 0,
+            cache_dir: cache_dir.to_path_buf(),
+        };
+        let from_disk = || translated::cached_for(cache_dir, &blob, Stage::Geometry, 0, windows, split_wave64, 0, || compile_one().map(|c| (c, false)));
+        cached_shader(cache, key, &blob, from_disk)?.as_ref().clone()
+    } else {
+        compile_one()?
+    };
+    Ok((cs, record))
+}
+
+/// The compute pass of the GS pipeline of console `vs` + `gs` (independent of its PS and fixed
+/// state), translated and cached under the key `console_geometry` uses at runtime.
+pub fn console_geometry_cs_in(vs: &[u8], gs: &[u8], split_wave64: bool, windows: u32) -> Result<Compiled, String> {
+    let windows = windows_for_stage(windows, Stage::Geometry);
+    console_geometry_cs_with(vs, gs, split_wave64, windows, &dxc::cache_dir(), shader_cache(), |code, g| {
+        compile_console_geometry(code, g, split_wave64, windows)
+    })
+    .map(|(cs, _)| cs)
+}
+
+/// A legacy GS pipeline: the ES variant of a console VS + the GS as one program.
+pub fn console_geometry(vs: &[u8], gs: &[u8], ps: Option<&[u8]>, split_wave64: bool) -> Result<TwoPass, String> {
+    let windows = windows_for_stage(mem_windows(), Stage::Geometry);
+    let (cs, record) = console_geometry_cs_with(vs, gs, split_wave64, windows, &dxc::cache_dir(), shader_cache(), |code, g| {
+        compile_console_geometry(code, g, split_wave64, windows)
+    })?;
+    finish_two_pass_compiled(cs, record, ps)
+}
+
+/// The geometry shader (gs_6_6 DXIL) that draws a console rect list's rectangles behind the
+/// console VS `vs` (its container): `emit::rect_list_gs` for the VS's output signature, which
+/// is what the translated VS's output struct is declared from.
+pub fn rect_list_gs(vs: &[u8]) -> Result<Vec<u8>, String> {
+    let outputs = crate::gpu::dxbc::signatures(vs).1;
+    if outputs.is_empty() {
+        return Err("the VS has no output signature".into());
+    }
+    Ok(dxc::compile_cached(&super::emit::rect_list_gs(&outputs), "main", "gs_6_6")?.0)
+}
+
+/// XCL shader ABI root signature (see the module docs); `graphics` allows an input layout.
+pub fn abi_root_signature(dev: &ID3D12Device, graphics: bool) -> Result<ID3D12RootSignature, String> {
+    abi_root_signature_with(dev, graphics, &[])
+}
+
+/// A static sampler (register `k`, space 1) from its S#; static samplers have only three
+/// border colours (others: transparent black).
+pub fn static_sampler_desc(k: u32, (w, comparison): &StaticSampler) -> D3D12_STATIC_SAMPLER_DESC {
+    let d = crate::gpu::desc::sampler_d3d12(w, *comparison);
+    let border = match d.BorderColor {
+        [0.0, 0.0, 0.0, 1.0] => D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK,
+        [1.0, 1.0, 1.0, 1.0] => D3D12_STATIC_BORDER_COLOR_OPAQUE_WHITE,
+        _ => D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK,
+    };
+    D3D12_STATIC_SAMPLER_DESC {
+        Filter: d.Filter,
+        AddressU: d.AddressU,
+        AddressV: d.AddressV,
+        AddressW: d.AddressW,
+        MipLODBias: d.MipLODBias,
+        MaxAnisotropy: d.MaxAnisotropy,
+        ComparisonFunc: d.ComparisonFunc,
+        BorderColor: border,
+        MinLOD: d.MinLOD,
+        MaxLOD: d.MaxLOD,
+        ShaderRegister: k,
+        RegisterSpace: 1,
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    }
+}
+
+/// The ABI root signature with the pipeline's static samplers (registers 0.., space 1).
+pub fn abi_root_signature_with(dev: &ID3D12Device, graphics: bool, samplers: &[StaticSampler]) -> Result<ID3D12RootSignature, String> {
+    abi_signature(dev, graphics, samplers, 0, None)
+}
+
+/// The ABI root signature of a VS + PS pipeline whose `samplers` are the VS's first `vs` static
+/// samplers, then the PS's (`stage_static_samplers`).
+pub fn abi_graphics_root_signature_with(dev: &ID3D12Device, samplers: &[StaticSampler], vs: usize) -> Result<ID3D12RootSignature, String> {
+    abi_signature(dev, true, samplers, vs, None)
+}
+
+/// The static samplers of a pipeline whose `samplers` are the VS's first `vs`, then the PS's.
+/// Each stage's take registers 0.. (space 1), so a PS is translated with `sampler_base` 0
+/// whatever VS it is linked with; when both stages have some, they share those registers and
+/// each stage sees only its own. With one stage's only (`vs` 0 or all), all stages see them.
+pub fn stage_static_samplers(samplers: &[StaticSampler], vs: usize) -> Vec<D3D12_STATIC_SAMPLER_DESC> {
+    let at = |s: &[StaticSampler], visibility| -> Vec<D3D12_STATIC_SAMPLER_DESC> {
+        s.iter().enumerate().map(|(k, s)| D3D12_STATIC_SAMPLER_DESC { ShaderVisibility: visibility, ..static_sampler_desc(k as u32, s) }).collect()
+    };
+    if vs == 0 || vs >= samplers.len() {
+        return at(samplers, D3D12_SHADER_VISIBILITY_ALL);
+    }
+    let (v, p) = samplers.split_at(vs);
+    let mut out = at(v, D3D12_SHADER_VISIBILITY_VERTEX);
+    out.extend(at(p, D3D12_SHADER_VISIBILITY_PIXEL));
+    out
+}
+
+/// The per-dispatch slab data used by a split compute pipeline. Direct command-list dispatches
+/// keep root constants; an indirect-only pipeline can use a root CBV without changing their ABI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChainSlabBinding {
+    RootConstants,
+    RootCbv,
+}
+
+/// Record all piece dispatches after the six common root views have been bound.
+/// The slabs of at most `most` groups a chain runs a dispatch of `grid` groups in, as (first
+/// group, groups): whole planes, else whole rows, else parts of one. Each uses the same scratch.
+pub(crate) fn dispatch_slabs(grid: [u32; 3], most: u64) -> Vec<([u32; 3], [u32; 3])> {
+    let [x, y, z] = grid;
+    let fit = |n: u32, of: u64| (n as u64).min((most / of.max(1)).max(1)) as u32;
+    let sx = fit(x, 1);
+    let sy = if sx == x { fit(y, x as u64) } else { 1 };
+    let sz = if sx == x && sy == y { fit(z, x as u64 * y as u64) } else { 1 };
+    let at = |n: u32, step: u32| (0..n).step_by(step.max(1) as usize).map(move |k| (k, step.min(n - k)));
+    let mut out = Vec::new();
+    for (oz, nz) in at(z, sz) {
+        for (oy, ny) in at(y, sy) {
+            for (ox, nx) in at(x, sx) {
+                out.push(([ox, oy, oz], [nx, ny, nz]));
+            }
+        }
+    }
+    out
+}
+
+/// A chain's dispatch of `grid` groups, `most` of them at once (`dispatch_slabs`). `used`: the
+/// list (or one before it) has used `scratch`. `bind` sets each piece on `list` (on a title's
+/// list: past the hook of a title's SetPipelineState).
+pub(crate) unsafe fn record_dispatch_chain<'a>(
+    list: &ID3D12GraphicsCommandList, grid: [u32; 3], most: u64, scratch: &ID3D12Resource, used: bool,
+    pieces: impl IntoIterator<Item = &'a ID3D12PipelineState> + Clone,
+    mut bind_pipeline: impl FnMut(&ID3D12PipelineState),
+) {
+    list.SetComputeRootUnorderedAccessView(6, scratch.GetGPUVirtualAddress());
+    for (slab, (origin, size)) in dispatch_slabs(grid, most).into_iter().enumerate() {
+    let ([x, y, z], [ox, oy, oz]) = (size, origin);
+    for (i, piece) in pieces.clone().into_iter().enumerate() {
+        if i != 0 || slab != 0 || used {
+            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 { UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }) } }]);
+        }
+        let constants = [x, y, z, i as u32, ox, oy, oz, 0];
+        list.SetComputeRoot32BitConstants(7, 8, constants.as_ptr().cast(), 0);
+        bind_pipeline(piece);
+        list.Dispatch(x, y, z);
+    }
+    }
+}
+
+/// One round of an indirect chain (written by `INDIRECT_SLICER`): the eight words a direct
+/// dispatch sets as its root constants, then its Dispatch arguments, shared by every piece in
+/// that round (`chain_command_signature`).
+pub(crate) const CHAIN_COMMAND_BYTES: u32 = 256;
+pub(crate) const CHAIN_DISPATCH_AT: u64 = 32;
+// (`chain_command_signature` reads the Dispatch arguments right after its eight root constants)
+const _: () = assert!(CHAIN_DISPATCH_AT == 8 * 4);
+
+/// The command signature of a chain piece's indirect dispatch under the chain root signature
+/// `rs` (`dispatch_chain_root_signature`): a round's eight words go to the root constants a
+/// direct dispatch sets (parameter 7, `record_dispatch_chain`), then its Dispatch arguments. So
+/// direct and indirect dispatches run the same pieces, built once under one root signature.
+pub(crate) fn chain_command_signature(dev: &ID3D12Device, rs: &ID3D12RootSignature) -> Result<ID3D12CommandSignature, String> {
+    // (by root signature, kept alive here so its address names no other)
+    static MADE: Mutex<Vec<(ID3D12RootSignature, ID3D12CommandSignature)>> = Mutex::new(Vec::new());
+    let mut made = MADE.lock().unwrap();
+    if let Some((_, sig)) = made.iter().find(|m| windows::core::Interface::as_raw(&m.0) == windows::core::Interface::as_raw(rs)) {
+        return Ok(sig.clone());
+    }
+    let args = [
+        D3D12_INDIRECT_ARGUMENT_DESC {
+            Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
+            Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 { Constant: D3D12_INDIRECT_ARGUMENT_DESC_0_1 { RootParameterIndex: 7, DestOffsetIn32BitValues: 0, Num32BitValuesToSet: 8 } },
+        },
+        D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ..Default::default() },
+    ];
+    let desc = D3D12_COMMAND_SIGNATURE_DESC { ByteStride: CHAIN_COMMAND_BYTES, NumArgumentDescs: 2, pArgumentDescs: args.as_ptr(), NodeMask: 0 };
+    let mut sig = None;
+    unsafe { dev.CreateCommandSignature(&desc, rs, &mut sig) }.map_err(|e| format!("CreateCommandSignature (chain): {e}"))?;
+    let sig: ID3D12CommandSignature = sig.ok_or("CreateCommandSignature (chain)")?;
+    made.push((rs.clone(), sig.clone()));
+    Ok(sig)
+}
+
+const INDIRECT_SLICER: &str = r#"
+#define RS "RootConstants(num32BitConstants=2, b0), SRV(t0), UAV(u0)"
+cbuffer C : register(b0) { uint rounds; uint most; };
+ByteAddressBuffer args : register(t0);
+RWByteAddressBuffer cmds : register(u0);
+void put(uint r, uint3 n, uint3 o) {
+    uint at = r * 256;
+    cmds.Store4(at, uint4(n, 0));
+    cmds.Store4(at + 16, uint4(o, 0));
+    cmds.Store3(at + 32, n);
+}
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main() {
+    uint3 g = min(args.Load3(0), 65535);
+    uint3 s;
+    s.x = min(g.x, max(most, 1));
+    s.y = s.x == g.x ? min(g.y, max(most / max(g.x, 1), 1)) : 1;
+    s.z = s.x == g.x && s.y == g.y ? min(g.z, max(most / max(g.x, 1) / max(g.y, 1), 1)) : 1;
+    uint3 c = (g + s - 1) / s;
+    bool partial = any(g == 0) ? false : c.x > rounds || c.y > rounds / max(c.x, 1) || c.z > rounds / max(c.x * c.y, 1);
+    uint r = 0;
+    if (!partial && all(g != 0))
+        for (uint oz = 0; oz < g.z; oz += s.z)
+            for (uint oy = 0; oy < g.y; oy += s.y)
+                for (uint ox = 0; ox < g.x; ox += s.x) {
+                    uint3 o = uint3(ox, oy, oz);
+                    put(r++, min(s, g - o), o);
+                }
+    for (; r < rounds; r++) put(r, 0, 0);
+    uint at = rounds * 256;
+    cmds.Store3(at, partial ? g : 0);
+}
+"#;
+
+pub(crate) fn chain_tail_offset(rounds: u32) -> u64 {
+    u64::from(rounds) * u64::from(CHAIN_COMMAND_BYTES)
+}
+
+fn indirect_slicer(dev: &ID3D12Device) -> Result<(ID3D12RootSignature, ID3D12PipelineState), String> {
+    static MADE: Mutex<Option<(usize, ID3D12RootSignature, ID3D12PipelineState)>> = Mutex::new(None);
+    let mut made = MADE.lock().unwrap();
+    if let Some((_, rs, pso)) = made.as_ref().filter(|m| m.0 == windows::core::Interface::as_raw(dev) as usize) {
+        return Ok((rs.clone(), pso.clone()));
+    }
+    let dxil = super::dxc::compile(INDIRECT_SLICER, "main", "cs_6_0", &[])?;
+    unsafe {
+        let rs: ID3D12RootSignature = dev.CreateRootSignature(0, &dxil).map_err(|e| format!("indirect slicer root signature: {e}"))?;
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC { pRootSignature: std::mem::transmute_copy(&rs),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: dxil.as_ptr().cast(), BytecodeLength: dxil.len() }, ..Default::default() };
+        let pso: ID3D12PipelineState = dev.CreateComputePipelineState(&desc).map_err(|e| format!("indirect slicer pipeline: {e}"))?;
+        *made = Some((windows::core::Interface::as_raw(dev) as usize, rs.clone(), pso.clone()));
+        Ok((rs, pso))
+    }
+}
+
+#[cfg(test)]
+pub(crate) unsafe fn chain_commands_buffer(dev: &ID3D12Device, rounds: u32) -> Option<ID3D12Resource> {
+    chain_commands_storage(dev, chain_tail_offset(rounds) + 12)
+}
+
+pub(crate) unsafe fn chain_commands_storage(dev: &ID3D12Device, bytes: u64) -> Option<ID3D12Resource> {
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: bytes, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..Default::default()
+    };
+    let mut resource = None;
+    dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, CreationNodeMask: 1, VisibleNodeMask: 1, ..Default::default() },
+        D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, None, &mut resource).ok()?;
+    resource
+}
+
+pub(crate) unsafe fn record_indirect_slicer(
+    list: &ID3D12GraphicsCommandList, args: u64, rounds: u32, most: u64, out: &ID3D12Resource,
+    mut bind_pipeline: impl FnMut(&ID3D12PipelineState),
+) -> Result<(), String> {
+    let mut dev = None;
+    list.GetDevice(&mut dev).map_err(|e| e.to_string())?;
+    let (rs, pso) = indirect_slicer(&dev.ok_or("device")?)?;
+    let constants = [rounds, most.min(u64::from(u32::MAX)) as u32];
+    list.SetComputeRootSignature(&rs);
+    bind_pipeline(&pso);
+    list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
+    list.SetComputeRootShaderResourceView(1, args);
+    list.SetComputeRootUnorderedAccessView(2, out.GetGPUVirtualAddress());
+    list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 { UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }) } }]);
+    list.Dispatch(1, 1, 1);
+    // INDIRECT_ARGUMENT alone: vkd3d-proton hoists an ExecuteIndirect's preprocessing to the start
+    // of its command buffer (or of the submit) unless the list transitions something to exactly
+    // that state before it, so with any other bit set the pieces read the commands before this
+    // pass wrote them: zeros or a dispatch before's groups and slab origins (RADV: a TCP page
+    // fault where a split chain's indirect dispatch runs)
+    list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 { Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+            pResource: std::mem::transmute_copy(out), Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            StateAfter: D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT }) } }]);
+    Ok(())
+}
+
+/// Complete the command-storage state cycle. A closed list can then be submitted repeatedly, and
+/// another indirect dispatch recorded later on this list can overwrite the same commands at zero.
+pub(crate) unsafe fn restore_indirect_commands(list: &ID3D12GraphicsCommandList, commands: &ID3D12Resource) {
+    list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 { Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+            pResource: std::mem::transmute_copy(commands), Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            StateBefore: D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+            StateAfter: D3D12_RESOURCE_STATE_UNORDERED_ACCESS }) } }]);
+}
+
+/// The pieces of a chain for the `rounds` the slicer wrote into `commands`, under the chain root
+/// signature: `sig` is its `chain_command_signature`.
+pub(crate) unsafe fn record_dispatch_chain_indirect<'a>(
+    list: &ID3D12GraphicsCommandList, sig: &ID3D12CommandSignature, commands: &ID3D12Resource, rounds: u32,
+    scratch: &ID3D12Resource, pieces: impl IntoIterator<Item = &'a ID3D12PipelineState> + Clone,
+    mut bind_pipeline: impl FnMut(&ID3D12PipelineState),
+) {
+    list.SetComputeRootUnorderedAccessView(6, scratch.GetGPUVirtualAddress());
+    for r in 0..rounds {
+        let offset = u64::from(r) * u64::from(CHAIN_COMMAND_BYTES);
+        for piece in pieces.clone() {
+            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 { UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }) } }]);
+            bind_pipeline(piece);
+            list.ExecuteIndirect(sig, 1, commands, offset, None::<&ID3D12Resource>, 0);
+        }
+    }
+}
+
+pub(crate) fn dispatch_chain_root_signature(dev: &ID3D12Device, samplers: &[StaticSampler]) -> Result<ID3D12RootSignature, String> {
+    abi_signature(dev, false, samplers, 0, Some(ChainSlabBinding::RootConstants))
+}
+
+/// A split-pipeline root signature specialized for indirect dispatch. Its pipeline states must
+/// remain separate from those made by `dispatch_chain_root_signature` because their root ABIs differ.
+#[allow(dead_code)]
+pub(crate) fn dispatch_chain_indirect_root_signature(dev: &ID3D12Device, samplers: &[StaticSampler]) -> Result<ID3D12RootSignature, String> {
+    abi_signature(dev, false, samplers, 0, Some(ChainSlabBinding::RootCbv))
+}
+
+fn chain_slab_parameter(binding: ChainSlabBinding) -> D3D12_ROOT_PARAMETER1 {
+    let (ty, value) = match binding {
+        ChainSlabBinding::RootConstants => (
+            D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            D3D12_ROOT_PARAMETER1_0 { Constants: D3D12_ROOT_CONSTANTS {
+                ShaderRegister: 0, RegisterSpace: 2, Num32BitValues: 8,
+            } },
+        ),
+        ChainSlabBinding::RootCbv => (
+            D3D12_ROOT_PARAMETER_TYPE_CBV,
+            D3D12_ROOT_PARAMETER1_0 { Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                ShaderRegister: 0, RegisterSpace: 2, Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+            } },
+        ),
+    };
+    D3D12_ROOT_PARAMETER1 { ParameterType: ty, Anonymous: value, ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL }
+}
+
+fn abi_signature(
+    dev: &ID3D12Device, graphics: bool, samplers: &[StaticSampler], vs: usize, split: Option<ChainSlabBinding>,
+) -> Result<ID3D12RootSignature, String> {
+    let statics = stage_static_samplers(samplers, vs);
+    unsafe {
+        // u0 io, u1 res, u2..u5 the memory windows (`gpu::uma`; unused ones need no binding)
+        let mut params: Vec<D3D12_ROOT_PARAMETER1> = (0..6)
+            .map(|i| D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR1 { ShaderRegister: i, RegisterSpace: 0, Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            })
+            .collect();
+        if let Some(binding) = split {
+            params.push(D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 { Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                    ShaderRegister: 0, RegisterSpace: 2, Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                } },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            });
+            params.push(chain_slab_parameter(binding));
+        }
+        let mut flags = D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED;
+        if graphics {
+            flags |= D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+        }
+        let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+            Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+            Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                    NumParameters: params.len() as u32,
+                    pParameters: params.as_ptr(),
+                    NumStaticSamplers: statics.len() as u32,
+                    pStaticSamplers: if statics.is_empty() { std::ptr::null() } else { statics.as_ptr() },
+                    Flags: flags,
+                },
+            },
+        };
+        let mut blob: Option<ID3DBlob> = None;
+        D3D12SerializeVersionedRootSignature(&desc, &mut blob, None).map_err(|e| format!("{e}"))?;
+        let blob = blob.ok_or("root signature")?;
+        dev.CreateRootSignature(0, std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize())).map_err(|e| format!("CreateRootSignature: {e}"))
+    }
+}
+
+#[cfg(test)]
+mod slab_tests {
+    use super::{chain_slab_parameter, chain_tail_offset, dispatch_slabs, ChainSlabBinding, CHAIN_COMMAND_BYTES, CHAIN_DISPATCH_AT};
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE, D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+        D3D12_ROOT_PARAMETER_TYPE_CBV,
+    };
+
+    #[test]
+    fn each_stage_s_static_samplers_start_at_register_zero() {
+        use super::stage_static_samplers;
+        use windows::Win32::Graphics::Direct3D12::{D3D12_SHADER_VISIBILITY_ALL, D3D12_SHADER_VISIBILITY_PIXEL, D3D12_SHADER_VISIBILITY_VERTEX};
+        let s = |k: u32| ([k, 0, 0, 0], false);
+        let layout = |samplers: &[_], vs| stage_static_samplers(samplers, vs).iter().map(|d| (d.ShaderRegister, d.RegisterSpace, d.ShaderVisibility)).collect::<Vec<_>>();
+        let (all, vertex, pixel) = (D3D12_SHADER_VISIBILITY_ALL, D3D12_SHADER_VISIBILITY_VERTEX, D3D12_SHADER_VISIBILITY_PIXEL);
+        // one stage's only (a compute pipeline, a PS or VS alone): as before, seen by all stages
+        assert_eq!(layout(&[s(1), s(2)], 0), [(0, 1, all), (1, 1, all)]);
+        assert_eq!(layout(&[s(1), s(2)], 2), [(0, 1, all), (1, 1, all)]);
+        // both stages': the PS's at the registers it was translated for with `sampler_base` 0
+        assert_eq!(layout(&[s(1), s(2), s(3)], 2), [(0, 1, vertex), (1, 1, vertex), (0, 1, pixel)]);
+        assert_eq!(layout(&[s(1), s(2), s(3)], 1), [(0, 1, vertex), (0, 1, pixel), (1, 1, pixel)]);
+    }
+
+    #[test]
+    fn direct_and_indirect_chain_slab_parameters_have_distinct_abis() {
+        let direct = chain_slab_parameter(ChainSlabBinding::RootConstants);
+        let indirect = chain_slab_parameter(ChainSlabBinding::RootCbv);
+        assert_eq!(direct.ParameterType, D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS);
+        assert_eq!(indirect.ParameterType, D3D12_ROOT_PARAMETER_TYPE_CBV);
+        unsafe {
+            assert_eq!(direct.Anonymous.Constants.ShaderRegister, 0);
+            assert_eq!(direct.Anonymous.Constants.RegisterSpace, 2);
+            assert_eq!(direct.Anonymous.Constants.Num32BitValues, 8);
+            assert_eq!(indirect.Anonymous.Descriptor.ShaderRegister, 0);
+            assert_eq!(indirect.Anonymous.Descriptor.RegisterSpace, 2);
+            assert_eq!(indirect.Anonymous.Descriptor.Flags, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE);
+        }
+    }
+
+    #[test]
+    fn indirect_whole_arguments_follow_aligned_piece_commands() {
+        for rounds in [1, 16, 1024] {
+            let tail = chain_tail_offset(rounds);
+            assert_eq!(tail, u64::from(rounds * CHAIN_COMMAND_BYTES));
+            assert_eq!(tail % 256, 0);
+            assert_eq!(CHAIN_DISPATCH_AT, 32);
+        }
+    }
+
+    #[test]
+    fn slabs_cover_a_dispatch_once_within_their_size() {
+        for grid in [[1, 1, 1], [2, 3, 2], [240, 135, 1], [65_535, 2, 1], [5, 1, 7]] {
+            for most in [0, 1, 3, 239, 240, 1000, u64::MAX] {
+                let slabs = dispatch_slabs(grid, most);
+                let groups = |s: [u32; 3]| s.into_iter().map(u64::from).product::<u64>();
+                assert_eq!(slabs.iter().map(|s| groups(s.1)).sum::<u64>(), groups(grid), "{grid:?} {most}");
+                assert!(slabs.iter().all(|s| groups(s.1) <= most.max(1)), "{grid:?} {most}");
+                for (o, n) in &slabs {
+                    assert!((0..3).all(|k| n[k] > 0 && o[k] + n[k] <= grid[k]), "{grid:?} {most}");
+                }
+                let mut firsts: Vec<_> = slabs.iter().map(|s| s.0).collect();
+                firsts.sort();
+                firsts.dedup();
+                assert_eq!(firsts.len(), slabs.len());
+                // the first is the largest: the scratch is made for it
+                assert!(slabs.iter().all(|s| groups(s.1) <= groups(slabs[0].1)));
+            }
+        }
+        assert_eq!(dispatch_slabs([240, 135, 1], 1400).len(), 27, "five rows of 240 at once");
+        assert!(dispatch_slabs([0, 4, 4], 8).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod shader_cache_tests {
+    use super::*;
+
+    /// The switch form (no heap windows, or a pipeline retried in it) has 4 root UAVs: a wider
+    /// count there is 4, which every translator takes; the heap form keeps all of them.
+    #[test]
+    fn the_switch_form_never_asks_for_more_windows_than_root_uavs() {
+        let heap = super::super::HEAP_WINDOWS;
+        // (`XCL_HEAP_FLAT=1` adds its own flag to the heap form: not what this checks)
+        let windows_for = |n, h| windows_for_mode(n, h) & !super::super::HEAP_FLAT;
+        assert_eq!(windows_for(16, false), 4);
+        assert_eq!(windows_for(8, false), 4);
+        assert_eq!(windows_for(16, true), 16 | heap);
+        assert_eq!((windows_for(4, false), windows_for(4, true)), (4, 4 | heap));
+        assert_eq!((windows_for(1, false), windows_for(1, true)), (1, 1));
+        for n in [1u32, 2, 4, 8, 16] {
+            for h in [false, true] {
+                let w = windows_for(n, h);
+                assert!(super::super::valid_window_count((w & !heap) as usize, w & heap != 0), "{n} windows, heap {h}: {w:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn heap_flat_partitions_only_compute_cache_keys() {
+        let windows = 4 | super::super::HEAP_WINDOWS | super::super::HEAP_FLAT;
+        assert_eq!(windows_for_stage(windows, Stage::Compute), windows);
+        for stage in [Stage::Vertex, Stage::Pixel, Stage::Mesh] {
+            assert_eq!(windows_for_stage(windows, stage), windows & !super::super::HEAP_FLAT);
+        }
+    }
+
+    #[test]
+    fn spin_bound_and_bounded_mesh_barrier_switches_have_their_own_identity() {
+        let id = translated::identity_for("source-a", "dxc-a");
+        assert_eq!(translated::spin_identity_for(id, None, true, &[]), id);
+        let spin20 = translated::spin_identity_for(id, Some(20), true, &[]);
+        let spin14 = translated::spin_identity_for(id, Some(14), true, &[]);
+        let bounded = translated::spin_identity_for(id, None, false, &[]);
+        let all = [id, spin20, spin14, bounded, translated::spin_identity_for(id, Some(20), false, &[])];
+        for (i, a) in all.iter().enumerate() {
+            assert!(all[i + 1..].iter().all(|b| a != b), "{all:x?}");
+        }
+    }
+
+    /// Each spin switch that is not as by default, and the spin statistics, has an identity of
+    /// its own (`emit::spin_switch_tags`).
+    #[test]
+    fn spin_switches_and_stats_have_their_own_identity() {
+        use crate::gpu::recomp::emit::{spin_switch_tags, with_spin_switch};
+        let id = translated::identity_for("source-a", "dxc-a");
+        let of = |tags: Vec<&'static str>| translated::spin_identity_for(id, None, true, &tags);
+        // every switch as by default, then `flip` the other way
+        const DEFAULTS: [(&str, bool); 8] = [
+            ("XCL_X_FAIL_FAST", true),
+            ("XCL_X_DEAD_LEAVES", true),
+            ("XCL_X64_MASK_PLAN", true),
+            ("XCL_NATIVE_BARRIER_COMPUTE", false),
+            ("XCL_RECORD_GUARD", true),
+            ("XCL_POLL_PASSES", false),
+            ("XCL_COHERENT_POLL", true),
+            ("XCL_SPIN_STATS", false),
+        ];
+        fn tags_with(flip: Option<&'static str>) -> Vec<&'static str> {
+            fn go(rest: &[(&'static str, bool)], flip: Option<&'static str>) -> Vec<&'static str> {
+                match rest.split_first() {
+                    None => spin_switch_tags(),
+                    Some((&(name, default), rest)) => with_spin_switch(name, default != (flip == Some(name)), || go(rest, flip)),
+                }
+            }
+            go(&DEFAULTS, flip)
+        }
+        assert!(tags_with(None).is_empty(), "{:?}", tags_with(None));
+        let mut all = vec![of(Vec::new())];
+        for (name, _) in DEFAULTS {
+            let tags = tags_with(Some(name));
+            assert_eq!(tags.len(), 1, "{name} flipped: {tags:?}");
+            all.push(of(tags));
+        }
+        assert_eq!(tags_with(Some("XCL_SPIN_STATS")), vec!["xcl-spin-stats-2"]);
+        for (i, a) in all.iter().enumerate() {
+            assert!(all[i + 1..].iter().all(|b| a != b), "{all:x?}");
+        }
+    }
+
+    #[test]
+    fn wave_mode_line_names_the_form_and_why() {
+        assert_eq!(
+            wave_mode_line(Some((32, 32)), false),
+            "wave64 compute / mesh / geometry split into 32-lane halves, wave64 VS / PS with the upper-lanes form (the driver may pick 32 lanes) (device waves 32-32)"
+        );
+        assert_eq!(
+            wave_mode_line(Some((32, 64)), false),
+            "wave64 compute / mesh / geometry native wave64, wave64 VS / PS with the upper-lanes form (the driver may pick 32 lanes) (device waves 32-64)"
+        );
+        assert_eq!(wave_mode_line(Some((64, 64)), false), "wave64 compute / mesh / geometry native wave64, wave64 VS / PS as they are (device waves 64-64)");
+        assert!(wave_mode_line(Some((64, 64)), true).starts_with("wave64 compute / mesh / geometry split into 32-lane halves"));
+        assert!(wave_mode_line(Some((64, 64)), true).ends_with("(XCL_SPLIT_WAVE64=1)"));
+        assert!(wave_mode_line(None, false).ends_with("(wave range unknown)"));
+    }
+
+    #[test]
+    fn translated_identity_tracks_sources_and_dxc() {
+        let built_source = env!("XCL_TRANSLATOR_SOURCE_ID");
+        assert_eq!(built_source.len(), 16);
+        assert!(u64::from_str_radix(built_source, 16).is_ok());
+        let a = translated::identity_for("source-a", "dxc-a");
+        assert_ne!(a, 0);
+        assert_eq!(a, translated::identity_for("source-a", "dxc-a"));
+        assert_ne!(a, translated::identity_for("source-b", "dxc-a"));
+        assert_ne!(a, translated::identity_for("source-a", "dxc-b"));
+    }
+
+    #[test]
+    fn translated_identity_tracks_the_ps_skip_run_through() {
+        let a = translated::identity_for("source-a", "dxc-a");
+        assert_eq!(translated::ps_skip_tagged(a, false), a);
+        assert_ne!(translated::ps_skip_tagged(a, true), a);
+    }
+
+    #[test]
+    fn translated_namespace_tracks_every_request_input() {
+        let dir = PathBuf::from("cache");
+        let base = translated::file(&dir, 42, b"console", Stage::Compute, 3, 2, false);
+        let paths = [
+            base.clone(),
+            translated::file(&dir, 43, b"console", Stage::Compute, 3, 2, false),
+            translated::file(&dir, 42, b"consolf", Stage::Compute, 3, 2, false),
+            translated::file(&dir, 42, b"console", Stage::Vertex, 3, 2, false),
+            translated::file(&dir, 42, b"console", Stage::Compute, 4, 2, false),
+            translated::file(&dir, 42, b"console", Stage::Compute, 3, 3, false),
+            translated::file(&dir, 42, b"console", Stage::Compute, 3, 2, true),
+        ];
+        assert_eq!(paths.iter().collect::<std::collections::HashSet<_>>().len(), paths.len());
+        assert!(base.starts_with(dir.join("translated").join("v2").join("000000000000002a")));
+    }
+
+    /// A translation on disk comes back for the same bytes and semantic identity only: other
+    /// bytes of the same length, another translator/toolchain or a cut file are misses.
+    #[test]
+    fn translations_on_disk_need_the_same_bytes_and_identity() {
+        let dir = std::env::temp_dir().join(format!("xcl-translated-{}", std::process::id()));
+        let path = dir.join("t.bin");
+        let c = Compiled { dispatch_chain: None, dxil: synthetic_dxil(5), samplers: vec![([7, 8, 9, 10], true), ([1, 2, 3, 4], false)], dispatch_remap: Some((2, 1)) };
+        translated::store_in(&path, 42, b"console", &c);
+        let back = translated::load_in(&path, 42, b"console").expect("stored");
+        assert_eq!((back.dxil, back.samplers, back.dispatch_remap), (c.dxil.clone(), c.samplers.clone(), c.dispatch_remap));
+        assert!(translated::load_in(&path, 43, b"console").is_none(), "another identity");
+        assert!(translated::load_in(&path, 42, b"consolf").is_none(), "other bytes");
+        let full = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &full[..full.len() - 1]).unwrap();
+        assert!(translated::load_in(&path, 42, b"console").is_none(), "a cut file");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn translated_v2_ignores_valid_entries_outside_its_namespace() {
+        let dir = std::env::temp_dir().join(format!("xcl-translated-legacy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let blob = b"console";
+        let ident = 42;
+        let unnamespaced = dir.join("translated").join(format!("{:016x}_Compute_0_1_0.bin", crate::gpu::shader::fnv64(blob)));
+        // Use a valid v2 payload so the miss proves the namespace, rather than header parsing,
+        // kept the old root-level location out of consideration.
+        let old = compiled(3);
+        translated::store_in(&unnamespaced, ident, blob, &old);
+
+        let mut calls = 0;
+        let first = translated::cached_in(&dir, ident, blob, Stage::Compute, 0, 1, false, || {
+            calls += 1;
+            Ok(compiled(7))
+        })
+        .unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(first.dxil, synthetic_dxil(7));
+        assert!(unnamespaced.exists());
+        assert!(translated::file(&dir, ident, blob, Stage::Compute, 0, 1, false).exists());
+
+        let second = translated::cached_in(&dir, ident, blob, Stage::Compute, 0, 1, false, || panic!("v2 entry was not reused")).unwrap();
+        assert_eq!(second.dxil, first.dxil);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Direct DXIL entries have their own identity per routing mode and translator version;
+    /// the HLSL identity is the pre-direct one (its entries stay valid).
+    #[test]
+    fn direct_dxil_identity_never_collides_with_hlsl() {
+        use translated::{identity_for, identity_with, Backend};
+        let hlsl = identity_with("s", "t", Backend::Hlsl, 1);
+        assert_eq!(hlsl, identity_for("s", "t"));
+        assert_eq!(hlsl, identity_with("s", "t", Backend::Hlsl, 2), "the direct version does not touch HLSL entries");
+        let ids = [
+            hlsl,
+            identity_with("s", "t", Backend::DirectCompute, 1),
+            identity_with("s", "t", Backend::DirectAll, 1),
+            identity_with("s", "t", Backend::DirectCompute, 2),
+            identity_with("s2", "t", Backend::DirectCompute, 1),
+            identity_with("s", "t2", Backend::DirectCompute, 1),
+        ];
+        assert!(ids.iter().all(|&i| i != 0));
+        assert_eq!(ids.iter().collect::<std::collections::HashSet<_>>().len(), ids.len());
+    }
+
+    /// An edit of the direct translator's sources changes the direct entries' identity (no
+    /// `TRANSLATOR_VERSION` bump needed) and leaves the HLSL path's.
+    #[test]
+    fn direct_dxil_identity_tracks_its_sources() {
+        use translated::{direct_version, identity_with, Backend};
+        let built = env!("XCL_DIRECT_DXIL_SOURCE_ID");
+        assert_eq!(built.len(), 16);
+        assert!(u64::from_str_radix(built, 16).is_ok());
+        let id = |backend, version, source| identity_with("s", "t", backend, direct_version(version, source));
+        for backend in [Backend::DirectCompute, Backend::DirectAll] {
+            assert_ne!(id(backend, 7, built), id(backend, 7, "edited"), "{backend:?}: edited sources, same version");
+            assert_ne!(id(backend, 7, built), id(backend, 8, built), "{backend:?}: a version bump");
+        }
+        assert_eq!(id(Backend::Hlsl, 7, built), id(Backend::Hlsl, 8, "edited"));
+    }
+
+    #[test]
+    fn huge_direct_threshold_from_env() {
+        assert_eq!(huge_direct_min_from(None), Some(HUGE_DIRECT_MIN_DEFAULT));
+        assert_eq!(huge_direct_min_from(Some("1")), Some(HUGE_DIRECT_MIN_DEFAULT));
+        assert_eq!(huge_direct_min_from(Some("0")), None);
+        assert_eq!(huge_direct_min_from(Some(" 200 ")), Some(200 << 10));
+        assert_eq!(huge_direct_min_from(Some("junk")), Some(HUGE_DIRECT_MIN_DEFAULT));
+    }
+
+    /// Hit / miss through a temp cache dir: a direct entry is reused by the same identity and
+    /// is a miss for the HLSL identity (and the other way round) for the same request.
+    #[test]
+    fn direct_and_hlsl_disk_entries_are_separate() {
+        use translated::{cached_in, identity_with, Backend};
+        let dir = std::env::temp_dir().join(format!("xcl-translated-direct-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let blob = b"console-direct";
+        let hlsl = identity_with("s", "t", Backend::Hlsl, 1);
+        let direct = identity_with("s", "t", Backend::DirectCompute, 1);
+        let go = |ident, marker: u8, calls: &mut u32| {
+            cached_in(&dir, ident, blob, Stage::Compute, 0, 1, true, || {
+                *calls += 1;
+                Ok(compiled(marker))
+            })
+            .unwrap()
+            .dxil[67]
+        };
+        let mut calls = 0;
+        assert_eq!(go(direct, 1, &mut calls), 1);
+        assert_eq!(go(direct, 9, &mut calls), 1, "direct hit");
+        assert_eq!(calls, 1);
+        assert_eq!(go(hlsl, 2, &mut calls), 2, "HLSL misses the direct entry");
+        assert_eq!(calls, 2);
+        assert_eq!(go(hlsl, 9, &mut calls), 2, "HLSL hit");
+        assert_eq!(go(direct, 9, &mut calls), 1, "direct entry not overwritten");
+        assert_eq!(calls, 2);
+        let v2 = identity_with("s", "t", Backend::DirectCompute, 2);
+        assert_eq!(go(v2, 3, &mut calls), 3, "a version bump misses");
+        // another split_wave64 / sampler base is another entry
+        let other = cached_in(&dir, direct, blob, Stage::Compute, 0, 1, false, || Ok(compiled(4))).unwrap();
+        assert_eq!(other.dxil[67], 4);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A shader `XCL_HANG_FALLBACK` lists gets its own translated-cache identity: the direct
+    /// DXIL entry of its bytes (from the runs before the hang) is a miss for it, and its HLSL
+    /// entry leaves the direct one as it was for when it is listed no more.
+    #[test]
+    fn a_hang_listed_shader_misses_its_direct_dxil_entry() {
+        use translated::{cached_in, identity_with, Backend};
+        let dir = std::env::temp_dir().join(format!("xcl-translated-hang-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let blob = b"console-hung";
+        let direct = identity_with("s", "t", Backend::DirectCompute, 1);
+        let listed = hang_fallback::identity(direct);
+        let go = |ident, marker: u8, calls: &mut u32| {
+            cached_in(&dir, ident, blob, Stage::Compute, 0, 1, true, || {
+                *calls += 1;
+                Ok(compiled(marker))
+            })
+            .unwrap()
+            .dxil[67]
+        };
+        let mut calls = 0;
+        assert_eq!(go(direct, 1, &mut calls), 1, "the direct DXIL entry");
+        assert_eq!(go(listed, 2, &mut calls), 2, "listed: translated again, not the direct entry");
+        assert_eq!(calls, 2);
+        assert_eq!(go(listed, 9, &mut calls), 2, "listed: its own entry next time");
+        assert_eq!(go(direct, 9, &mut calls), 1, "the direct entry is kept");
+        assert_eq!(calls, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Only compute HLSL that DXC would compile unoptimised goes to the direct translator.
+    #[test]
+    fn only_enormous_compute_hlsl_is_rerouted() {
+        let at = dxc::UNOPTIMISED_ABOVE;
+        assert!(enormous(Stage::Compute, at + 1));
+        assert!(!enormous(Stage::Compute, at), "compiled at -O1 as before");
+        assert!(!enormous(Stage::Vertex, at + 1));
+        assert!(!enormous(Stage::Pixel, at + 1));
+    }
+
+    /// A rerouted translation comes back from the disk under its own identity, which follows the
+    /// direct translator's version; the HLSL path's entries are not touched by a version bump.
+    #[test]
+    fn rerouted_disk_entries_follow_the_direct_translator() {
+        use translated::{cached_rerouted, rerouted_identity};
+        let dir = std::env::temp_dir().join(format!("xcl-translated-rerouted-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (enormous_blob, plain_blob) = (b"console-enormous".as_slice(), b"console-plain".as_slice());
+        let ident = 0x1234;
+        let go = |blob: &[u8], version: u64, marker: u8, rerouted: bool, calls: &mut u32| {
+            cached_rerouted(&dir, ident, version, blob, Stage::Compute, 0, 1, true, || {
+                *calls += 1;
+                Ok((compiled(marker), rerouted))
+            })
+            .unwrap()
+            // (`compiled`: a DXIL container whose marker byte is 67, not its first byte)
+            .dxil[67]
+        };
+        let mut calls = 0;
+        assert_eq!(go(enormous_blob, 7, 1, true, &mut calls), 1);
+        assert_eq!(go(enormous_blob, 7, 9, true, &mut calls), 1, "rerouted hit");
+        assert_eq!(calls, 1);
+        let rerouted_file = translated::file(&dir, rerouted_identity(ident, 7), enormous_blob, Stage::Compute, 0, 1, true);
+        assert!(rerouted_file.exists(), "kept under the rerouted identity");
+        assert!(!translated::file(&dir, ident, enormous_blob, Stage::Compute, 0, 1, true).exists(), "not under the HLSL one");
+        assert_eq!(go(plain_blob, 7, 2, false, &mut calls), 2);
+        assert_eq!(calls, 2);
+        // a new direct translator: the rerouted program is translated again, the HLSL one is not
+        assert_eq!(go(enormous_blob, 8, 3, true, &mut calls), 3, "a version bump misses");
+        assert_eq!(go(plain_blob, 8, 9, false, &mut calls), 2, "HLSL entry kept");
+        assert_eq!(calls, 3);
+        assert_ne!(rerouted_identity(ident, 7), ident);
+        assert_ne!(rerouted_identity(ident, 7), rerouted_identity(ident + 1, 7));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rerouted_disk_entries_follow_compact_nesting_policy() {
+        use std::process::Command;
+
+        const RUN: &str = "XCL_TEST_REROUTED_CACHE_RUN";
+        if let Ok(case) = std::env::var(RUN) {
+            let (marker, expected) = case.split_once(':').unwrap();
+            let marker = marker.parse::<u8>().unwrap();
+            let read = |blob: &[u8], value, rerouted| {
+                translated::cached(&dxc::cache_dir(), blob, Stage::Compute, 0, 1, true, || {
+                    Ok((compiled(value), rerouted))
+                }).unwrap().dxil[67]
+            };
+            assert_eq!(read(b"console-enormous", marker, true), expected.parse::<u8>().unwrap());
+            assert_eq!(read(b"console-plain", marker + 16, false), 17);
+            return;
+        }
+
+        // These identities use OnceLock. Restart to test what changing real CLI settings does
+        // to a shared disk cache, including the HLSL entry written by the first process.
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("xcl-translated-nesting-{}-{nonce}", std::process::id()));
+        for (nest, split, case) in [
+            ("0", "12500", "1:1"),
+            ("4", "12500", "2:2"),
+            ("4", "0", "3:3"),
+            ("off", "12500", "9:1"),
+            ("4", "12500", "9:2"),
+            ("4", "0", "9:3"),
+        ] {
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["gpu::recomp::pso::shader_cache_tests::rerouted_disk_entries_follow_compact_nesting_policy", "--exact", "--nocapture"])
+                .env(RUN, case)
+                .env("XCL_DXIL_CACHE", &dir)
+                .env("XCL_TRANSLATED_CACHE", "1")
+                .env("XCL_DIRECT_DXIL", "0")
+                .env("XCL_DIRECT_COMPACT_NEST", nest)
+                .env("XCL_DIRECT_SPLIT_INSTRUCTIONS", split)
+                .output().unwrap();
+            assert!(out.status.success(), "nest={nest}, split={split}: {}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn key(hash: u64) -> ShaderKey {
+        ShaderKey {
+            hash,
+            stage: Stage::Compute,
+            sampler_base: 0,
+            windows: 1,
+            split_wave64: false,
+            rt32_mask: 0,
+            cache_dir: "cache".into(),
+        }
+    }
+
+    fn synthetic_dxil(marker: u8) -> Vec<u8> {
+        let mut b = vec![0u8; 68];
+        b[..4].copy_from_slice(b"DXBC");
+        b[20..24].copy_from_slice(&1u32.to_le_bytes());
+        b[24..28].copy_from_slice(&68u32.to_le_bytes());
+        b[28..32].copy_from_slice(&1u32.to_le_bytes());
+        b[32..36].copy_from_slice(&36u32.to_le_bytes());
+        b[36..40].copy_from_slice(b"DXIL");
+        b[40..44].copy_from_slice(&24u32.to_le_bytes());
+        b[52..56].copy_from_slice(b"DXIL");
+        b[67] = marker;
+        b
+    }
+
+    #[test]
+    fn translated_cache_rejects_corrupt_dxil_payload_and_rebuilds() {
+        let dir = std::env::temp_dir().join(format!("xcl-translated-corrupt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let blob = b"console-corrupt";
+        let ident = 42u64;
+        let path = translated::file(&dir, ident, blob, Stage::Compute, 0, 1, false);
+
+        // Store a valid entry first, then corrupt only the DXIL payload while keeping the
+        // XCLTRAN2 header and payload length intact (e.g. zeroed blocks after a hard reset).
+        let valid = Compiled { dispatch_chain: None, dxil: synthetic_dxil(1), samplers: vec![([1, 2, 3, 4], false)], dispatch_remap: None };
+        translated::store_in(&path, ident, blob, &valid);
+        let mut raw = std::fs::read(&path).unwrap();
+        let dxil_start = raw.len() - valid.dxil.len();
+        raw[dxil_start..].fill(0);
+        std::fs::write(&path, &raw).unwrap();
+        assert!(translated::load_in(&path, ident, blob).is_none(), "zeroed DXIL payload must not load as a cache hit");
+
+        // Also corrupt only the inner DXIL magic inside an otherwise valid-looking DXBC chunk.
+        let mut bad_inner = valid.dxil.clone();
+        bad_inner[52..56].fill(0);
+        raw[dxil_start..].copy_from_slice(&bad_inner);
+        std::fs::write(&path, &raw).unwrap();
+        assert!(translated::load_in(&path, ident, blob).is_none(), "corrupt inner DXIL header must not load as a cache hit");
+
+        // `cached_in` must rebuild, overwrite the corrupt file on disk, and reuse the rebuilt entry.
+        let mut calls = 0usize;
+        let rebuilt = translated::cached_in(&dir, ident, blob, Stage::Compute, 0, 1, false, || {
+            calls += 1;
+            Ok(Compiled { dispatch_chain: None, dxil: synthetic_dxil(9), samplers: vec![([5, 6, 7, 8], true)], dispatch_remap: None })
+        })
+        .unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(rebuilt.dxil, synthetic_dxil(9));
+
+        let cached = translated::cached_in(&dir, ident, blob, Stage::Compute, 0, 1, false, || {
+            panic!("rebuilt translated cache entry was not reused")
+        })
+        .unwrap();
+        assert_eq!(cached.dxil, synthetic_dxil(9));
+        assert_eq!(cached.samplers, vec![([5, 6, 7, 8], true)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn translated_cache_rejects_invalid_fresh_dxil_without_poisoning_disk() {
+        let dir = std::env::temp_dir().join(format!("xcl-translated-fresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let blob = b"console-fresh";
+        let ident = 42u64;
+        let path = translated::file(&dir, ident, blob, Stage::Compute, 0, 1, false);
+
+        let err = translated::cached_in(&dir, ident, blob, Stage::Compute, 0, 1, false, || {
+            Ok(Compiled { dispatch_chain: None, dxil: b"not DXIL".to_vec(), samplers: Vec::new(), dispatch_remap: None })
+        })
+        .err()
+        .expect("invalid fresh DXIL must be rejected");
+        assert!(err.contains("invalid DXIL container"), "{err}");
+        assert!(!path.exists(), "invalid fresh DXIL must not be written to disk");
+
+        translated::store_in(&path, ident, blob, &Compiled { dispatch_chain: None, dxil: b"not DXIL".to_vec(), samplers: Vec::new(), dispatch_remap: None });
+        assert!(!path.exists(), "store_in must not write an invalid DXIL container");
+
+        // A real container emitted by the direct DXIL backend must be accepted and cached.
+        let real_direct = crate::gpu::dxil::shader::Shader::new(crate::gpu::dxil::container::Stage::Compute, (6, 6)).finish([1, 1, 1], None);
+        let stored = translated::cached_in(&dir, ident, blob, Stage::Compute, 0, 1, false, || {
+            Ok(Compiled { dispatch_chain: None, dxil: real_direct.clone(), samplers: Vec::new(), dispatch_remap: None })
+        })
+        .unwrap();
+        assert_eq!(stored.dxil, real_direct);
+        let hit = translated::cached_in(&dir, ident, blob, Stage::Compute, 0, 1, false, || {
+            panic!("valid direct DXIL entry was not reused")
+        })
+        .unwrap();
+        assert_eq!(hit.dxil, real_direct);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn compiled(marker: u8) -> Compiled {
+        Compiled {
+            dispatch_chain: None,
+            dxil: synthetic_dxil(marker),
+            samplers: vec![([marker as u32; 4], false)],
+            dispatch_remap: None,
+        }
+    }
+
+    #[test]
+    fn translated_cache_reuses_unsplit_read_buffer() {
+        let dir = std::env::temp_dir().join(format!("xcl-translated-buffer-{}", std::process::id()));
+        let path = dir.join("entry");
+        let blob = b"console-buffer";
+        for count in [0, 1, 65] {
+            let mut expected = compiled(7);
+            expected.samplers = (0..count).map(|i| ([i, i + 1, i + 2, i + 3], i % 2 != 0)).collect();
+            translated::store_in(&path, 42, blob, &expected);
+            let raw = std::fs::read(&path).unwrap();
+            let (ptr, capacity) = (raw.as_ptr(), raw.capacity());
+            let actual = translated::decode_entry(raw, 42, blob).unwrap();
+            assert_eq!(actual.dxil, expected.dxil);
+            assert_eq!(actual.samplers, expected.samplers);
+            assert!(actual.dispatch_chain.is_none());
+            assert_eq!(actual.dxil.as_ptr(), ptr, "reuse the file allocation");
+            assert_eq!(actual.dxil.capacity(), capacity);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn translated_cache_buffer_decode_preserves_validation_and_split_entries() {
+        let dir = std::env::temp_dir().join(format!("xcl-translated-decode-{}", std::process::id()));
+        let path = dir.join("entry");
+        let blob = b"console-decode";
+        let mut expected = compiled(9);
+        translated::store_in(&path, 42, blob, &expected);
+        let raw = std::fs::read(&path).unwrap();
+        for len in 0..raw.len() {
+            assert!(translated::decode_entry(raw[..len].to_vec(), 42, blob).is_none(), "truncated at {len}");
+        }
+        for count in 1..=16 {
+            let mut trailing = raw.clone();
+            trailing.resize(raw.len() + count, 0);
+            assert!(translated::decode_entry(trailing, 42, blob).is_none(), "{count} trailing bytes");
+        }
+
+        let chain = Arc::new(crate::gpu::dxil::kernel::DispatchChain {
+            dwords_per_group: 8,
+            pieces: vec![synthetic_dxil(2), synthetic_dxil(3)],
+        });
+        expected.dispatch_chain = Some(chain.clone());
+        translated::store_in(&path, 42, blob, &expected);
+        let split = std::fs::read(&path).unwrap();
+        let actual = translated::load_in(&path, 42, blob).unwrap();
+        assert_eq!(actual.dxil, expected.dxil);
+        assert_eq!(actual.samplers, expected.samplers);
+        let actual_chain = actual.dispatch_chain.unwrap();
+        assert_eq!(actual_chain.dwords_per_group, chain.dwords_per_group);
+        assert_eq!(actual_chain.pieces, chain.pieces);
+        for len in raw.len() + 1..split.len() {
+            assert!(translated::decode_entry(split[..len].to_vec(), 42, blob).is_none(), "split truncated at {len}");
+        }
+        for offset in [0, 4, 8, 12] {
+            let mut corrupt = split.clone();
+            corrupt[raw.len() + offset..raw.len() + offset + 4].fill(0);
+            assert!(translated::decode_entry(corrupt, 42, blob).is_none(), "invalid split field at {offset}");
+        }
+        let mut trailing = split;
+        trailing.push(0);
+        assert!(translated::decode_entry(trailing, 42, blob).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn shader_cache_skips_repeated_translation_and_disk_lookups() {
+        let cache = Mutex::new(ShaderCache::new(1 << 20));
+        let mut calls = 0;
+        let first = cached_shader(&cache, key(1), b"a", || {
+            calls += 1;
+            Ok(compiled(7))
+        })
+        .unwrap();
+        for _ in 0..100 {
+            let next = cached_shader(&cache, key(1), b"a", || {
+                panic!("repeated shader reached the compiler path")
+            })
+            .unwrap();
+            assert!(Arc::ptr_eq(&first, &next));
+            assert_eq!(next.dxil, first.dxil);
+            assert_eq!(next.samplers, first.samplers);
+        }
+        assert_eq!(calls, 1);
+        let mut owned = first.as_ref().clone();
+        owned.dxil[67] = 99;
+        owned.samplers.clear();
+        assert_eq!(first.dxil[67], 7);
+        assert_eq!(first.samplers.len(), 1);
+    }
+
+    #[test]
+    fn shader_cache_checks_context_and_blob_bytes() {
+        let cache = Mutex::new(ShaderCache::new(1 << 20));
+        let original = key(7);
+        let a = cached_shader(&cache, original.clone(), b"a", || Ok(compiled(1))).unwrap();
+        for changed in [
+            ShaderKey {
+                stage: Stage::Vertex,
+                ..original.clone()
+            },
+            ShaderKey {
+                sampler_base: 1,
+                ..original.clone()
+            },
+            ShaderKey {
+                windows: 2,
+                ..original.clone()
+            },
+            ShaderKey {
+                cache_dir: "other cache".into(),
+                ..original.clone()
+            },
+        ] {
+            let b = cached_shader(&cache, changed, b"a", || Ok(compiled(2))).unwrap();
+            assert!(!Arc::ptr_eq(&a, &b));
+            assert_eq!(b.dxil[67], 2);
+        }
+        let b = cached_shader(&cache, original.clone(), b"b", || Ok(compiled(3))).unwrap();
+        assert_eq!(b.dxil[67], 3);
+        let a_again =
+            cached_shader(&cache, original, b"a", || panic!("original entry lost")).unwrap();
+        assert!(Arc::ptr_eq(&a, &a_again));
+    }
+
+    #[test]
+    fn shader_cache_retries_failed_and_deferred_compiles() {
+        let cache = Mutex::new(ShaderCache::new(1 << 20));
+        assert!(cached_shader(&cache, key(1), b"a", || Err("compile failed".into())).is_err());
+        let dir = std::env::temp_dir().join(format!("xcl-shader-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (result, missed) = dxc::cached_only(|| {
+            cached_shader(&cache, key(1), b"a", || {
+                let dxil = dxc::compile_cached_in(&dir, "probe", "main", "cs_6_6")?.0;
+                Ok(Compiled {
+                            dispatch_chain: None,
+                    dxil,
+                    samplers: Vec::new(),
+                    dispatch_remap: None,
+                })
+            })
+        });
+        assert!(result.is_err() && missed);
+        assert!(cache.lock().unwrap().entries.is_empty());
+        let t = cached_shader(&cache, key(1), b"a", || Ok(compiled(9))).unwrap();
+        assert_eq!(t.dxil[67], 9);
+    }
+
+    #[test]
+    fn shader_cache_evicts_old_entries_and_skips_oversized_shaders() {
+        let t = Arc::new(compiled(1));
+        let limit = 2 * ShaderEntry {
+            key: key(1),
+            blob: b"a".to_vec(),
+            shader: t.clone(),
+            gen: 0,
+        }
+        .bytes();
+        let mut cache = ShaderCache::new(limit);
+        cache.insert(key(1), b"a", t.clone());
+        cache.insert(key(2), b"b", t.clone());
+        assert!(cache.get(&key(1), b"a").is_some());
+        cache.insert(key(3), b"c", t.clone());
+        assert!(cache.get(&key(2), b"b").is_none());
+        assert!(cache.get(&key(1), b"a").is_some());
+        assert!(cache.get(&key(3), b"c").is_some());
+        cache.insert(
+            key(4),
+            b"d",
+            Arc::new(Compiled {
+                dispatch_chain: None,
+                dxil: vec![0; limit + 1],
+                samplers: Vec::new(),
+                dispatch_remap: None,
+            }),
+        );
+        assert!(cache.get(&key(4), b"d").is_none());
+        assert_eq!(cache.bytes, limit);
+        assert_eq!(cache.entries.len(), 2);
+        let mut cache = ShaderCache::new(64 << 20);
+        for i in 0..=(SHADER_CACHE_MAX_ENTRIES as u64) {
+            cache.insert(key(i), b"a", t.clone());
+        }
+        assert_eq!(cache.entries.len(), SHADER_CACHE_MAX_ENTRIES);
+        assert!(cache.get(&key(0), b"a").is_none());
+    }
+
+    #[test]
+    fn shader_cache_charges_split_piece_capacity_on_insert() {
+        let mut split = compiled(7);
+        split.dispatch_chain = Some(Arc::new(crate::gpu::dxil::kernel::DispatchChain {
+            dwords_per_group: 8,
+            pieces: vec![vec![0u8; 4096], vec![0u8; 2048]],
+        }));
+        let split = Arc::new(split);
+        let entry = ShaderEntry { key: key(1), blob: b"split".to_vec(), shader: split.clone(), gen: 0 };
+        let piece_bytes: usize = split.dispatch_chain.as_ref().unwrap().pieces.iter().map(Vec::capacity).sum();
+        let mut cache = ShaderCache::new(entry.bytes() - piece_bytes);
+        cache.insert(key(1), b"split", split);
+        assert!(cache.entries.is_empty(), "a split shader larger than the byte budget is not admitted");
+        assert_eq!(cache.bytes, 0);
+    }
+
+    #[test]
+    fn shader_cache_coalesces_concurrent_same_key_compiles() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let cache = Mutex::new(ShaderCache::new(1 << 20));
+        let compiles = AtomicUsize::new(0);
+        let barrier = std::sync::Barrier::new(4);
+        let k = key(0xC0A1_E5CE);
+        std::thread::scope(|scope| {
+            let mut threads = Vec::new();
+            for _ in 0..4 {
+                let cache = &cache;
+                let compiles = &compiles;
+                let barrier = &barrier;
+                let k = k.clone();
+                threads.push(scope.spawn(move || {
+                    barrier.wait();
+                    cached_shader(cache, k, b"shared-ms", || {
+                        compiles.fetch_add(1, Ordering::AcqRel);
+                        std::thread::sleep(std::time::Duration::from_millis(40));
+                        Ok(compiled(0x42))
+                    })
+                }));
+            }
+            let results: Vec<_> = threads.into_iter().map(|t| t.join().unwrap().unwrap()).collect();
+            assert_eq!(compiles.load(Ordering::Acquire), 1, "concurrent same-key translates must coalesce to 1");
+            for r in &results[1..] {
+                assert!(Arc::ptr_eq(&results[0], r));
+            }
+        });
+    }
+
+    fn synthetic_mesh_container() -> Vec<u8> {
+        use crate::gpu::xbox::tests::{container, dxil_part, fssm, CODE};
+        use crate::gpu::xbox::shader_container::mesh_psv;
+        let psv0 = mesh_psv(3, 1, [32, 1, 1], [0, 0]);
+
+        // Minimal OSG1 with SV_Position (system_value = 1, mask = 0xF, float = 3).
+        let name = b"SV_Position\0";
+        let mut osg1 = Vec::new();
+        osg1.extend_from_slice(&1u32.to_le_bytes()); // count
+        osg1.extend_from_slice(&8u32.to_le_bytes()); // offset
+        let name_off = (8 + 32) as u32;
+        for w in [0u32, name_off, 0, 1, 3, 0, 0x0F0F, 0] {
+            osg1.extend_from_slice(&w.to_le_bytes());
+        }
+        osg1.extend_from_slice(name);
+
+        let f = fssm(&CODE, &[(7, 0)]);
+        container(&[
+            (b"SFI0", &[0; 8]),
+            (b"HASH", &[0; 20]),
+            (b"OSG1", &osg1),
+            (b"PSV0", &psv0),
+            (b"DXIL", &dxil_part(13, &[f])),
+        ])
+    }
+
+    #[test]
+    fn console_mesh_caches_hlsl_compute_pass_in_memory_and_on_disk() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let blob = synthetic_mesh_container();
+        let dir = std::env::temp_dir().join(format!("xcl-mesh-hlsl-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = Mutex::new(ShaderCache::new(64 << 20));
+        let compiles = AtomicUsize::new(0);
+
+        let run = |c: &Mutex<ShaderCache>| {
+            console_mesh_with(&blob, None, false, 1, &dir, c, |code, rodata, ms, wave64| {
+                compiles.fetch_add(1, Ordering::SeqCst);
+                compile_console_mesh(&blob, code, rodata, ms, wave64, 1, false)
+            })
+        };
+
+        let first = run(&cache).expect("first console_mesh compile");
+        assert_eq!(compiles.load(Ordering::SeqCst), 1);
+        assert_eq!(cache.lock().unwrap().entries.len(), 1);
+
+        // Second call must hit in-memory ShaderCache without re-translating or recompiling.
+        let second = run(&cache).expect("in-memory cached console_mesh");
+        assert_eq!(compiles.load(Ordering::SeqCst), 1);
+        assert_eq!(second.cs, first.cs);
+        assert_eq!(second.samplers, first.samplers);
+
+        // Cold RAM cache must hit the on-disk translated/v2 Stage::Mesh entry unless disk caching is disabled.
+        if std::env::var("XCL_TRANSLATED_CACHE").ok().as_deref() != Some("0") {
+            let cold_cache = Mutex::new(ShaderCache::new(64 << 20));
+            let third = run(&cold_cache).expect("disk cached console_mesh");
+            assert_eq!(compiles.load(Ordering::SeqCst), 1);
+            assert_eq!(third.cs, first.cs);
+            assert_eq!(third.samplers, first.samplers);
+        }
+
+        // Public entry point also populates the global cache so a cached_only repeat succeeds.
+        let pub_first = console_mesh(&blob, None, false).expect("public console_mesh");
+        let (pub_second, missed) = dxc::cached_only(|| console_mesh(&blob, None, false));
+        let pub_second = pub_second.expect("cached_only console_mesh hit");
+        assert!(!missed);
+        assert_eq!(pub_second.cs, pub_first.cs);
+        assert_eq!(pub_second.ms, pub_first.ms);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A VS with its ES variant and a GS (triangles in, a strip of up to 3 vertices out), each
+    /// one trivial program; `hash` fills the GS's HASH part (another GS of the same shape).
+    fn synthetic_geometry_pair(hash: u8) -> (Vec<u8>, Vec<u8>) {
+        use crate::gpu::xbox::tests::{container, dxil_part, fssm, CODE};
+        let mut r = vec![0u8; 48];
+        r[0..4].copy_from_slice(&3u32.to_le_bytes());
+        r[4..8].copy_from_slice(&5u32.to_le_bytes());
+        r[24] = 2; // GS
+        r[26..28].copy_from_slice(&3u16.to_le_bytes());
+        let mut psv0 = 48u32.to_le_bytes().to_vec();
+        psv0.extend_from_slice(&r);
+        psv0.extend_from_slice(&0u32.to_le_bytes());
+        let vs = container(&[(b"SFI0", &[0; 8]), (b"HASH", &[0; 20]), (b"DXIL", &dxil_part(1, &[fssm(&CODE, &[(2, 0)]), fssm(&CODE, &[(4, 0)])]))]);
+        let gs = container(&[(b"SFI0", &[0; 8]), (b"HASH", &[hash; 20]), (b"PSV0", &psv0), (b"DXIL", &dxil_part(2, &[fssm(&CODE, &[(3, 2)])]))]);
+        (vs, gs)
+    }
+
+    #[test]
+    fn console_geometry_caches_its_compute_pass_in_memory_and_on_disk() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (vs, gs) = synthetic_geometry_pair(0);
+        let (_, other_gs) = synthetic_geometry_pair(1);
+        let dir = std::env::temp_dir().join(format!("xcl-geometry-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = Mutex::new(ShaderCache::new(64 << 20));
+        let compiles = AtomicUsize::new(0);
+        let run = |c: &Mutex<ShaderCache>, gs: &[u8]| {
+            console_geometry_cs_with(&vs, gs, false, 1, &dir, c, |_, _| {
+                compiles.fetch_add(1, Ordering::SeqCst);
+                Ok(compiled(0x5A))
+            })
+        };
+
+        let (first, record) = run(&cache, &gs).expect("first geometry pass");
+        assert_eq!(compiles.load(Ordering::SeqCst), 1);
+        assert_eq!(record.max_vertices, super::super::GS_PRIMS_PER_GROUP * 3);
+        // the same pair again (another PS or state): from RAM
+        let (second, _) = run(&cache, &gs).expect("in-memory geometry pass");
+        assert_eq!(compiles.load(Ordering::SeqCst), 1);
+        assert_eq!((second.dxil, second.samplers), (first.dxil.clone(), first.samplers.clone()));
+        // a cold RAM cache (the next run, or the run after a precompile): from translated/v2
+        if std::env::var("XCL_TRANSLATED_CACHE").ok().as_deref() != Some("0") {
+            let cold = Mutex::new(ShaderCache::new(64 << 20));
+            let (third, _) = run(&cold, &gs).expect("disk cached geometry pass");
+            assert_eq!(compiles.load(Ordering::SeqCst), 1);
+            assert_eq!(third.dxil, first.dxil);
+            let names: Vec<String> = std::fs::read_dir(dir.join("translated").join("v2")).unwrap().flatten()
+                .flat_map(|d| std::fs::read_dir(d.path()).unwrap().flatten().map(|f| f.file_name().to_string_lossy().into_owned()))
+                .collect();
+            assert!(names.iter().any(|n| n.ends_with("_Geometry_0_1_0.bin")), "{names:?}");
+        }
+        // another GS with the same VS: its own pass
+        run(&cache, &other_gs).expect("other GS");
+        assert_eq!(compiles.load(Ordering::SeqCst), 2);
+        // (the VS's length keeps the boundary between the two containers in the key)
+        assert_ne!(geometry_key_blob(b"ab", b"c"), geometry_key_blob(b"a", b"bc"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn console_native_mesh_caches_in_memory_and_on_disk() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use crate::gpu::rdna2::encode;
+        use crate::gpu::xbox::shader_container::mesh_psv;
+        use crate::gpu::xbox::tests::{container, dxil_part, fssm};
+
+        let code = [
+            encode("S_MOV_B64", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 193)], None).unwrap(),
+            encode("S_MOV_B32", "ENC_SOP1", &[("SDST", 124), ("SSRC0", 255)], Some(128 | (128 << 12))).unwrap(),
+            encode("S_SENDMSG", "ENC_SOPP", &[("SIMM16", 9)], None).unwrap(),
+            encode("EXP", "ENC_EXP", &[("TGT", 12), ("EN", 15), ("VSRC0", 5), ("VSRC1", 5), ("VSRC2", 5), ("VSRC3", 5)], None).unwrap(),
+            encode("EXP", "ENC_EXP", &[("TGT", 20), ("EN", 1), ("VSRC0", 5), ("DONE", 1)], None).unwrap(),
+            encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap(),
+        ]
+        .concat();
+        let psv0 = mesh_psv(128, 128, [128, 1, 1], [0, 0]);
+        let name = b"SV_Position\0";
+        let mut osg1 = Vec::new();
+        osg1.extend_from_slice(&1u32.to_le_bytes());
+        osg1.extend_from_slice(&8u32.to_le_bytes());
+        for w in [0u32, 40, 0, 1, 3, 0, 0x0F0F, 0] {
+            osg1.extend_from_slice(&w.to_le_bytes());
+        }
+        osg1.extend_from_slice(name);
+        let blob = container(&[
+            (b"SFI0", &[0; 8]),
+            (b"HASH", &[0; 20]),
+            (b"OSG1", &osg1),
+            (b"PSV0", &psv0),
+            (b"DXIL", &dxil_part(13, &[fssm(&code, &[(7, 0)])])),
+        ]);
+
+        // Minimal PS container declaring SV_PrimitiveID in ISG1.
+        let pname = b"SV_PrimitiveID\0";
+        let mut isg1 = Vec::new();
+        isg1.extend_from_slice(&1u32.to_le_bytes());
+        isg1.extend_from_slice(&8u32.to_le_bytes());
+        for w in [0u32, 40, 0, 7, 1, 1, 0x0101, 0] {
+            isg1.extend_from_slice(&w.to_le_bytes());
+        }
+        isg1.extend_from_slice(pname);
+        let ps_with_prim_id = container(&[(b"ISG1", &isg1)]);
+
+        let dir = std::env::temp_dir().join(format!("xcl-native-mesh-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = Mutex::new(ShaderCache::new(64 << 20));
+        let compiles = AtomicUsize::new(0);
+
+        let run = |c: &Mutex<ShaderCache>, ps: Option<&[u8]>, sampler_base: u32| {
+            console_native_mesh_with_packing(&blob, ps, sampler_base, 1, true, &dir, c, |code, rodata, ms, ps_inputs| {
+                compiles.fetch_add(1, Ordering::SeqCst);
+                let o = crate::gpu::dxil::kernel::KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base };
+                let k = crate::gpu::dxil::native_mesh::translate_with_packing(code, o, ms, &rodata, ps_inputs, true)?;
+                Ok(Compiled { dxil: k.dxil, samplers: k.static_samplers, dispatch_chain: None, dispatch_remap: None })
+            })
+        };
+
+        let first = run(&cache, None, 0).expect("first native mesh translate");
+        assert_eq!(compiles.load(Ordering::SeqCst), 1);
+        assert_eq!(cache.lock().unwrap().entries.len(), 1);
+
+        // Repeat lookup hits in-memory ShaderCache without re-translating.
+        let second = run(&cache, None, 0).expect("in-memory cached native mesh");
+        assert_eq!(compiles.load(Ordering::SeqCst), 1);
+        assert_eq!(second.dxil, first.dxil);
+
+        // Cold RAM cache hits on-disk translated/v2 Stage::NativeMesh entry.
+        if std::env::var("XCL_TRANSLATED_CACHE").ok().as_deref() != Some("0") {
+            let cold_cache = Mutex::new(ShaderCache::new(64 << 20));
+            let third = run(&cold_cache, None, 0).expect("disk cached native mesh");
+            assert_eq!(compiles.load(Ordering::SeqCst), 1);
+            assert_eq!(third.dxil, first.dxil);
+            let names: Vec<String> = std::fs::read_dir(dir.join("translated").join("v2"))
+                .unwrap()
+                .flatten()
+                .flat_map(|d| std::fs::read_dir(d.path()).unwrap().flatten().map(|f| f.file_name().to_string_lossy().into_owned()))
+                .collect();
+            assert!(names.iter().any(|n| n.ends_with("_NativeMesh_0_1_1.bin")), "{names:?}");
+        }
+
+        // Different sampler_base and different PS ISG1 (adding SV_PrimitiveID) miss and cache separately.
+        let sb2 = run(&cache, None, 2).expect("sampler_base=2");
+        assert_eq!(compiles.load(Ordering::SeqCst), 2);
+        let with_prim = run(&cache, Some(&ps_with_prim_id), 0).expect("PS with SV_PrimitiveID");
+        assert_eq!(compiles.load(Ordering::SeqCst), 3);
+        assert_ne!(with_prim.dxil, first.dxil);
+        assert_eq!(run(&cache, Some(&ps_with_prim_id), 0).unwrap().dxil, with_prim.dxil);
+        assert_eq!(compiles.load(Ordering::SeqCst), 3);
+        assert_eq!(sb2.dxil, run(&cache, None, 2).unwrap().dxil);
+        assert_eq!(compiles.load(Ordering::SeqCst), 3);
+        assert!(!cache_allowed(Stage::NativeMesh, |v| v == "XCL_DXIL_NO_OPT"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shader_cache_bypasses_debug_overrides() {
+        for name in ["XCL_RECOMP_NO_STRUCTURED", "XCL_RECOMP_WHY", "XCL_X64_PRECISE_MASKS", "XCL_WAVE64_SPIN", "XCL_SAFE_BARRIER", "XCL_DXIL_NO_OPT"] {
+            assert!(!cache_allowed(Stage::Compute, |v| v == name));
+            assert!(!cache_allowed(Stage::Mesh, |v| v == name));
+            assert!(!cache_allowed(Stage::Vertex, |v| v == name));
+            assert!(!cache_allowed(Stage::Pixel, |v| v == name));
+        }
+        for name in [
+            "XCL_DEBUG_MAGENTA",
+            "XCL_DEBUG_LOD0",
+            "XCL_DEBUG_PS_SUB",
+            "XCL_DEBUG_PS_EXPR",
+        ] {
+            assert!(!cache_allowed(Stage::Pixel, |v| v == name));
+            assert!(!cache_allowed(Stage::PixelPacked, |v| v == name));
+            assert!(cache_allowed(Stage::Compute, |v| v == name));
+        }
+        assert!(cache_allowed(Stage::Pixel, |_| false));
+        assert!(cache_allowed(Stage::PixelPacked, |_| false));
+    }
+
+    /// `XCL_DEBUG_PS_SUB` / `XCL_DEBUG_CS_SUB`: the pairs of the shader named, none for another.
+    #[test]
+    fn a_debug_substitution_names_one_shader_by_its_dump_hash() {
+        let pairs = |v: &[(&str, &str)]| v.iter().map(|(f, t)| (f.to_string(), t.to_string())).collect::<Vec<_>>();
+        let v = "00000000DEADBEEF:r0.x=>0.0f||max(a, b)=>a";
+        assert_eq!(debug_subs(v, 0xdead_beef), Some(pairs(&[("r0.x", "0.0f"), ("max(a, b)", "a")])));
+        assert_eq!(debug_subs(" deadbeef :x=>y", 0xdead_beef), Some(pairs(&[("x", "y")])));
+        assert_eq!(debug_subs(v, 0xdead_bee0), None, "another shader");
+        assert_eq!(debug_subs("deadbeef", 0xdead_beef), None, "no substitutions");
+        assert_eq!(debug_subs("nothex:x=>y", 0xdead_beef), None);
+        // a part without `=>` is left out; `to` may hold a `:`
+        assert_eq!(debug_subs("deadbeef:x||a=>b?c:d", 0xdead_beef), Some(pairs(&[("a", "b?c:d")])));
+        let mut hlsl = "float r0 = a; r0 = a + a;".to_string();
+        apply_debug_subs(&mut hlsl, &pairs(&[("a", "1.0f"), ("r0", "q")]), "XCL_DEBUG_CS_SUB");
+        assert_eq!(hlsl, "flo1.0ft q = 1.0f; q = 1.0f + 1.0f;");
+        // with the switch unset no compute shader is named
+        if std::env::var_os("XCL_DEBUG_CS_SUB").is_none() {
+            assert_eq!(cs_subs(b"console", Stage::Compute), None);
+        }
+    }
+
+    #[test]
+    fn shader_cache_probe_does_not_wait_for_an_in_flight_compile() {
+        let cache = Mutex::new(ShaderCache::new(1 << 20));
+        let dir = std::env::temp_dir().join(format!("xcl-shader-pending-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (probe_tx, probe_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let cache = &cache;
+            let worker = scope.spawn(move || {
+                cached_shader(cache, key(1), b"a", || {
+                    started_tx.send(()).unwrap();
+                    release_rx
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .unwrap();
+                    Ok(compiled(1))
+                })
+            });
+            started_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap();
+            let probe = scope.spawn(move || {
+                let (result, missed) = dxc::cached_only(|| {
+                    cached_shader(cache, key(1), b"a", || {
+                        let dxil =
+                            dxc::compile_cached_in(&dir, "pending probe", "main", "cs_6_6")?.0;
+                        Ok(Compiled {
+                            dispatch_chain: None,
+                            dxil,
+                            samplers: Vec::new(),
+                            dispatch_remap: None,
+                        })
+                    })
+                });
+                probe_tx.send(result.is_err() && missed).unwrap();
+            });
+            let result = probe_rx.recv_timeout(std::time::Duration::from_secs(2));
+            release_tx.send(()).unwrap();
+            worker.join().unwrap().unwrap();
+            probe.join().unwrap();
+            assert!(result.unwrap());
+        });
+    }
+
+    /// A background build compiles a shader and a pipeline the title waits for needs the same
+    /// one: it is compiled once, and the compile is wanted from the moment the title waits for
+    /// the second pipeline – what a DXC job of the first build asks while it is held back.
+    #[test]
+    fn a_waiter_for_a_shared_shader_makes_its_compile_wanted() {
+        use crate::hle::d3d12x::pso_async;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+        if dxc::compile_threads() < 2 {
+            eprintln!("SKIPPED a_waiter_for_a_shared_shader_makes_its_compile_wanted: one PSO worker");
+            return;
+        }
+        let cache = Arc::new(Mutex::new(ShaderCache::new(1 << 20)));
+        let shared = key(0x2608_0001);
+        let compiles = Arc::new(AtomicUsize::new(0));
+        let (owner, joiner) = (0x7E57_2601usize, 0x7E57_2602usize);
+        let (demand_tx, demand_rx) = std::sync::mpsc::channel();
+        let (go, finish) = std::sync::mpsc::channel::<()>();
+        {
+            let (cache, shared, compiles) = (cache.clone(), shared.clone(), compiles.clone());
+            pso_async::submit(owner, true, Box::new(move || {
+                let r = cached_shader(&cache, shared, b"shared", || {
+                    compiles.fetch_add(1, Ordering::SeqCst);
+                    demand_tx.send(dxc::demand()).unwrap();
+                    let _ = finish.recv_timeout(Duration::from_secs(10));
+                    Ok(compiled(8))
+                });
+                if r.is_ok() { 0x2601 } else { 0 }
+            }));
+        }
+        let wanted = demand_rx.recv_timeout(Duration::from_secs(10)).expect("the background build compiles");
+        assert!(!wanted(), "nobody waits for the background build");
+        {
+            let (cache, shared, compiles) = (cache.clone(), shared.clone(), compiles.clone());
+            pso_async::submit(joiner, true, Box::new(move || {
+                let r = cached_shader(&cache, shared, b"shared", || {
+                    compiles.fetch_add(1, Ordering::SeqCst);
+                    Ok(compiled(9))
+                });
+                if r.is_ok_and(|s| s.dxil == synthetic_dxil(8)) { 0x2602 } else { 0 }
+            }));
+        }
+        let flight = shader_flight(shared);
+        let t = Instant::now();
+        while flight.waiters() == 0 && t.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(flight.waiters(), 1, "the second build waits for the compile");
+        assert!(!wanted(), "nobody waits for either build");
+        pso_async::need_by_submit(joiner);
+        let urgent = wanted();
+        go.send(()).unwrap();
+        assert!(urgent, "the title waits for the second build: the shared compile is wanted");
+        let t = Instant::now();
+        while (pso_async::is_pending(owner) || pso_async::is_pending(joiner)) && t.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!((pso_async::resolve(owner), pso_async::resolve(joiner)), (0x2601, 0x2602), "both built, the second from the first's compile");
+        assert_eq!(compiles.load(Ordering::SeqCst), 1);
+        assert_eq!(flight.waiters(), 0);
+        let _ = (pso_async::released(owner), pso_async::released(joiner));
+    }
+
+    #[test]
+    fn shader_cache_does_not_serialize_different_compiles() {
+        let cache = Mutex::new(ShaderCache::new(1 << 20));
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let mut threads = Vec::new();
+            for hash in [1, 2] {
+                let cache = &cache;
+                let barrier = &barrier;
+                threads.push(scope.spawn(move || {
+                    cached_shader(cache, key(hash), b"a", || {
+                        barrier.wait();
+                        Ok(compiled(1))
+                    })
+                }));
+            }
+            for thread in threads {
+                assert_eq!(thread.join().unwrap().unwrap().dxil[67], 1);
+            }
+        });
+    }
+
+    #[test]
+    fn translated_cache_caches_refusals_by_capability_identity() {
+        let dir = std::env::temp_dir().join(format!("xcl-translated-neg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let blob = b"console-shader-with-unsupported-op";
+        let ident_v1 = translated::identity_for("src-v1", "dxc-v1");
+        let ident_v2 = translated::identity_for("src-v2", "dxc-v1");
+
+        // 1. First refusal lowers once and writes capability-scoped `.err` marker with reason text.
+        let mut calls = 0usize;
+        let err1 = translated::cached_in(&dir, ident_v1, blob, Stage::Compute, 0, 1, false, || {
+            calls += 1;
+            Err("image_atomic_add_64 is not supported".into())
+        })
+        .err()
+        .unwrap();
+        assert_eq!(err1, "image_atomic_add_64 is not supported");
+        assert_eq!(calls, 1);
+
+        // 2. Second run with unchanged capability identity returns the identical reason with 0 lowerings.
+        let err2 = translated::cached_in(&dir, ident_v1, blob, Stage::Compute, 0, 1, false, || {
+            panic!("cached refusal must not re-lower")
+        })
+        .err()
+        .unwrap();
+        assert_eq!(err2, err1);
+
+        // 3. Changing wave mode (`split: true`) or translator source identity (`ident_v2`) invalidates
+        //    the marker and allows the shader to succeed cleanly.
+        let ok_split = translated::cached_in(&dir, ident_v1, blob, Stage::Compute, 0, 1, true, || {
+            Ok(compiled(3))
+        })
+        .unwrap();
+        assert_eq!(ok_split.dxil, compiled(3).dxil);
+
+        let ok_v2 = translated::cached_in(&dir, ident_v2, blob, Stage::Compute, 0, 1, false, || {
+            Ok(compiled(4))
+        })
+        .unwrap();
+        assert_eq!(ok_v2.dxil, compiled(4).dxil);
+
+        // 4. Disabled cache (`ident == 0`) bypasses negative markers completely.
+        let ok_disabled = translated::cached_in(&dir, 0, blob, Stage::Compute, 0, 1, false, || {
+            Ok(compiled(5))
+        })
+        .unwrap();
+        assert_eq!(ok_disabled.dxil, compiled(5).dxil);
+
+        // 5. A deferred `cached_only` miss is never recorded as a permanent refusal.
+        let deferred_blob = b"console-shader-deferred";
+        let (res, missed) = dxc::cached_only(|| {
+            translated::cached_in(&dir, ident_v1, deferred_blob, Stage::Compute, 0, 1, false, || {
+                let dxil = dxc::compile_cached_in(&dir, "deferred probe", "main", "cs_6_6")?.0;
+                Ok(Compiled { dxil, samplers: Vec::new(), dispatch_chain: None, dispatch_remap: None })
+            })
+        });
+        assert!(res.is_err() && missed);
+        let ok_after_defer = translated::cached_in(&dir, ident_v1, deferred_blob, Stage::Compute, 0, 1, false, || {
+            Ok(compiled(6))
+        })
+        .unwrap();
+        assert_eq!(ok_after_defer.dxil, compiled(6).dxil);
+
+        // 6. A transient DXC failure (e.g. OOM `0x8007000E`) formatted by `dxc.rs` is NOT cached
+        //    in `translated`, so the next call retries and succeeds; deterministic `: dxc: `
+        //    compile errors remain cached.
+        let transient_blob = b"console-shader-transient-dxc-oom";
+        let oom = translated::cached_in(&dir, ident_v1, transient_blob, Stage::Compute, 0, 1, false, || {
+            Err("DXIL cache C:\\cache\\0001.dxil (cs_6_6, entry \"main\", 128 B HLSL): Compile: E_OUTOFMEMORY (0x8007000E)".into())
+        })
+        .err()
+        .unwrap();
+        assert!(oom.contains("0x8007000E"));
+        let ok_after_oom = translated::cached_in(&dir, ident_v1, transient_blob, Stage::Compute, 0, 1, false, || {
+            Ok(compiled(7))
+        })
+        .unwrap();
+        assert_eq!(ok_after_oom.dxil, compiled(7).dxil);
+
+        let dxc_err_blob = b"console-shader-deterministic-dxc-err";
+        let dxc_err1 = translated::cached_in(&dir, ident_v1, dxc_err_blob, Stage::Compute, 0, 1, false, || {
+            Err("DXIL cache C:\\cache\\0002.dxil (cs_6_6, entry \"main\", 128 B HLSL): dxc: error: invalid op".into())
+        })
+        .err()
+        .unwrap();
+        let dxc_err2 = translated::cached_in(&dir, ident_v1, dxc_err_blob, Stage::Compute, 0, 1, false, || {
+            panic!("deterministic DXC rejection must stay cached in translated")
+        })
+        .err()
+        .unwrap();
+        assert_eq!(dxc_err2, dxc_err1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn translated_cache_rerouted_caches_refusals_and_skips_transient_errors() {
+        let dir = std::env::temp_dir().join(format!("xcl-rerouted-refusal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ident = 0x5555_6666_7777_8888u64;
+
+        // 1. Deterministic refusal cached under rerouted identity; version bump invalidates it.
+        let blob = b"console-rerouted-refusal";
+        let err1 = translated::cached_rerouted(&dir, ident, 7, blob, Stage::Compute, 0, 1, false, || {
+            Err("unsupported opcode".into())
+        })
+        .err()
+        .unwrap();
+        let err2 = translated::cached_rerouted(&dir, ident, 7, blob, Stage::Compute, 0, 1, false, || {
+            panic!("cached rerouted refusal must not re-lower")
+        })
+        .err()
+        .unwrap();
+        assert_eq!(err2, err1);
+        let ok_v8 = translated::cached_rerouted(&dir, ident, 8, blob, Stage::Compute, 0, 1, false, || {
+            Ok((compiled(11), true))
+        })
+        .unwrap();
+        assert_eq!(ok_v8.dxil, compiled(11).dxil);
+
+        // 2. Cross-process lock error ("DXIL cache: ...") is NOT cached by cached_rerouted.
+        let lock_blob = b"console-rerouted-lock-err";
+        let lock_err = translated::cached_rerouted(&dir, ident, 7, lock_blob, Stage::Compute, 0, 1, false, || {
+            Err("DXIL cache: cannot create the cross-process mutex".into())
+        })
+        .err()
+        .unwrap();
+        assert!(lock_err.contains("cross-process mutex"));
+        let ok_after_lock = translated::cached_rerouted(&dir, ident, 7, lock_blob, Stage::Compute, 0, 1, false, || {
+            Ok((compiled(12), false))
+        })
+        .unwrap();
+        assert_eq!(ok_after_lock.dxil, compiled(12).dxil);
+
+        // 3. DXC internal compiler error (which can wrap E_OUTOFMEMORY) is NOT cached.
+        let ice_blob = b"console-rerouted-dxc-ice";
+        let _ = translated::cached_rerouted(&dir, ident, 7, ice_blob, Stage::Compute, 0, 1, false, || {
+            Err("DXIL cache C:\\cache\\0003.dxil (cs_6_6, entry \"main\", 128 B HLSL): dxc: Internal Compiler error: ".into())
+        })
+        .err()
+        .unwrap();
+        let ok_after_ice = translated::cached_rerouted(&dir, ident, 7, ice_blob, Stage::Compute, 0, 1, false, || {
+            Ok((compiled(13), false))
+        })
+        .unwrap();
+        assert_eq!(ok_after_ice.dxil, compiled(13).dxil);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod direct_probe_tests {
+    use super::*;
+
+    /// The probe contract for both direct compute routes (`XCL_DIRECT_DXIL=1` and the default
+    /// huge-program route): inside `cached_only` nothing is translated – the blob below is not
+    /// even a console container, so any translation attempt would fail differently – and the
+    /// attempt counts as a miss; outside it the same call does translate (and fails to parse).
+    #[test]
+    fn direct_compute_routes_defer_inside_cached_only_probes() {
+        if !crate::gpu::dxil::kernel::enabled() && huge_direct_min().is_none() {
+            return crate::gpu::recomp::runner::skip_test("no direct compute route (XCL_DIRECT_HUGE=0)");
+        }
+        let blob = b"not a console shader";
+        let (r, missed) = dxc::cached_only(|| compile_console_shader(blob, Stage::Compute, 0, 1, false, 0));
+        assert!(missed, "a cached-only probe must mark the direct route as not compiled yet");
+        assert_eq!(r.err().as_deref(), Some("DXIL not compiled yet"));
+        // outside a probe the direct route runs (this blob then fails in translation, not deferral)
+        let e = compile_console_shader(blob, Stage::Compute, 0, 1, false, 0).err().unwrap_or_default();
+        assert_ne!(e, "DXIL not compiled yet");
+        assert!(!dxc::in_cached_only());
+    }
+
+    /// `defer_direct_compute` only defers inside a probe.
+    #[test]
+    fn defer_direct_compute_is_a_no_op_outside_probes() {
+        assert!(defer_direct_compute().is_ok());
+        let (r, missed) = dxc::cached_only(defer_direct_compute);
+        assert!(missed && r.is_err());
+    }
+
+    #[test]
+    fn rt32_mask_formats_and_cache_key() {
+        assert_eq!(crate::gpu::recomp::rt32_mask_from_formats(&[10, 28, 29, 34]), 0);
+        assert_eq!(crate::gpu::recomp::rt32_mask_from_formats(&[10, 42]), 1 << 1);
+        assert_eq!(crate::gpu::recomp::rt32_mask_from_formats(&[2, 17, 41, 43]), 0b1111);
+        assert_eq!(crate::gpu::recomp::rt32_mask_from_formats(&[40]), 0);
+
+        let dir = std::path::Path::new("cache");
+        let blob = b"ps-rt32-cache-key";
+        let base = translated::file(dir, 0x1234, blob, Stage::Pixel, 0, 1, false);
+        let zero = translated::file_for(dir, 0x1234, blob, Stage::Pixel, 0, 1, false, 0);
+        let rt1 = translated::file_for(dir, 0x1234, blob, Stage::Pixel, 0, 1, false, 1 << 1);
+        assert_eq!(base, zero, "rt32_mask == 0 must preserve the existing cache filename");
+        assert_ne!(base, rt1, "non-zero rt32_mask must use a distinct cache filename");
+        assert!(rt1.to_string_lossy().ends_with("_rt32_02.bin"));
+
+        let cache = Mutex::new(ShaderCache::new(1 << 20));
+        let k0 = ShaderKey { hash: 99, stage: Stage::Pixel, sampler_base: 0, windows: 1, split_wave64: false, rt32_mask: 0, cache_dir: "cache".into() };
+        let k1 = ShaderKey { rt32_mask: 1 << 1, ..k0.clone() };
+        let mk = |m: u8| Compiled { dispatch_chain: None, dxil: vec![m; 68], samplers: Vec::new(), dispatch_remap: None };
+        let a = cached_shader(&cache, k0, blob, || Ok(mk(1))).unwrap();
+        let b = cached_shader(&cache, k1, blob, || Ok(mk(2))).unwrap();
+        assert!(!Arc::ptr_eq(&a, &b));
+        assert_eq!(b.dxil[67], 2);
+
+        // Packed PS and unpacked PS must never collide in RAM or on disk, nor packed/unpacked native MS keys.
+        let pfile = translated::file_for(dir, 0x1234, blob, Stage::PixelPacked, 0, 1, false, 0);
+        assert_ne!(base, pfile);
+        assert_ne!(native_mesh_key_blob(b"ms", Some(&[]), true), native_mesh_key_blob(b"ms", Some(&[]), false));
+    }
+}
+
+#[cfg(test)]
+mod compile_time_bench {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn repeated_pso_shader_compile() {
+        use crate::gpu::xbox::tests::{fssm, sample, CODE};
+        let mut code = Vec::new();
+        for _ in 0..256 {
+            code.extend_from_slice(&CODE[..8]);
+        }
+        code.extend_from_slice(&CODE[8..]);
+        let mut f = fssm(&code, &[(6, 0)]);
+        for offset in [0x13C, 0x140, 0x144] {
+            f[offset..offset + 4].copy_from_slice(&1u32.to_le_bytes());
+        }
+        let blob = sample(5, &[f]);
+        let first = console_to_dxil(&blob, Stage::Compute, 0).unwrap();
+        let mut batches = Vec::new();
+        for _ in 0..5 {
+            let start = std::time::Instant::now();
+            for _ in 0..100 {
+                let next = console_to_dxil(&blob, Stage::Compute, 0).unwrap();
+                assert_eq!(next.dxil, first.dxil);
+                assert_eq!(next.samplers, first.samplers);
+            }
+            batches.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        println!("100 repeated PSO shader requests, warm DXIL cache, ms: {batches:?}");
+    }
+}
