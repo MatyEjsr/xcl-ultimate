@@ -57,7 +57,7 @@ XCL is a compatibility layer that runs Xbox Series X|S (GDK) games you own on a 
 | **Series S (`lockhart`) warm** | `EarlyDepth` OFF, default preset (180 s) | **`0` / `NONE`** | **`0.60`** | `45.0%` / `100%` | **`8 849 MiB`** | **`1 513`** (`65 ms` wait) |
 | Series S (`lockhart`) + `XCL_EARLY_DEPTH=1` warm | Experimental opt-in | **`0x887a0006` hang at `167.6 s`** | `0.60` | `61.4%` / `100%` | `9 063 MiB` | `1 596` |
 
-Because `lockhart` (`performance` preset) stayed free of device removals while delivering higher world throughput and lower VRAM (`8.8–9.2 GB`), both included launchers default to `XCL_DEVICE_TYPE=lockhart` with `XCL_EARLY_DEPTH=0`.
+The included GUI launcher (`scripts/Play-XCL-Ultimate.cmd`) no longer forces a console profile: it opens XCL's built-in menu (Run again / Choose a game…, then **Xbox Series X** or **Series S**) and uses upstream default render settings for the best image quality. On an RTX 3090-class GPU, choose **Xbox Series X**. `scripts/launch-nvidia-tuned.ps1 -Mode performance` keeps the benchmarked `lockhart` preset above, with `XCL_EARLY_DEPTH=0`.
 
 ### Building & Tuned Launch
 
@@ -71,10 +71,10 @@ cargo build --locked --profile release-lto -p xcl --bin xcl
 # Launch an unpacked title you own with the verified NVIDIA tuning preset
 .\scripts\launch-nvidia-tuned.ps1 -Game 'X:\Path\To\UnpackedGame\game.exe' -Mode performance
 
-# Or double-click / drag-and-drop onto scripts\Play-XCL-Ultimate.cmd to open the XCL GUI picker
+# Or double-click scripts\Play-XCL-Ultimate.cmd to open XCL's built-in GUI menu (game picker + Series X / Series S choice), or drag-and-drop a game exe onto it
 ```
 
-See [`scripts/launch-nvidia-tuned.ps1`](scripts/launch-nvidia-tuned.ps1) (`-Mode performance|quality` via `XCL_DEVICE_TYPE`, `-FpsCap`, `-DataRoot`, `-DxilCache`, `-DxcDir`, `-Prepare`, `-DisableNativeMesh`, `-EarlyDepth`) and [`scripts/Play-XCL-Ultimate.cmd`](scripts/Play-XCL-Ultimate.cmd).
+See [`scripts/launch-nvidia-tuned.ps1`](scripts/launch-nvidia-tuned.ps1) (`-Mode performance|quality` via `XCL_DEVICE_TYPE`, `-FpsCap`, `-DataRoot`, `-DxilCache`, `-DxcDir`, `-Prepare`, `-DisableNativeMesh`, `-EarlyDepth`) and [`scripts/Play-XCL-Ultimate.cmd`](scripts/Play-XCL-Ultimate.cmd) (GUI menu, upstream defaults).
 
 <p align="center"><img src="assets/readme/divider.svg" width="100%" alt=""></p>
 
