@@ -1,36 +1,28 @@
-# Security
+# Security (`MatyEjsr/xcl-ultimate`)
 
-## Supported versions
+## Supported Versions
 
-Only `main` is supported. There are no releases yet, so fixes land on `main` and nowhere else.
+Only `main` in [`MatyEjsr/xcl-ultimate`](https://github.com/MatyEjsr/xcl-ultimate) is maintained. Fixes land on `main` as verified.
 
-## Reporting a problem
+## Reporting a Vulnerability
 
-Please don't open a public issue for a security problem. Send it privately to a maintainer on the
-Discord instead: <https://discord.gg/xcl>
+Please do not open a public issue for a security vulnerability. Report it privately using GitHub Security Advisories:
 
-Say what the problem is, how to reproduce it, and which commit you tested. A small test case helps
-more than a long write-up.
+- <https://github.com/MatyEjsr/xcl-ultimate/security/advisories/new>
 
-Don't attach game files, dumps or anything else from a game package.
+Include a concise description, reproduction steps, and the commit hash you tested. Never attach unpacked game files, memory dumps, keys, or personal paths.
 
-## What counts
+Normal runtime bugs, shader issues, or GPU stability reports belong on [GitHub Issues](https://github.com/MatyEjsr/xcl-ultimate/issues).
 
-XCL runs a game's code with the same rights as your user account. It is not a sandbox, and a game
-run through it is no more contained than any other program you start yourself.
+## Scope & Trust Model
 
-Things worth reporting:
+XCL runs unpacked title binaries with your standard Windows user privileges; it is not a sandbox. Security-relevant reports include:
 
-- a write that gets past the overlay and changes the game folder or anything outside the title's
-  data folder
-- a console path (`GAME:`, `G:`, `S:\`, `T:\` …) that resolves to somewhere it shouldn't
-- a crafted game file (shader pack, RPF archive, texture, PE image) that makes XCL itself crash or
-  run code it shouldn't
-- `report.json` or the logs leaking something they shouldn't, like paths or names outside the game
+- writes escaping the VFS overlay into the read-only game folder or outside the configured `XCL_DATA_ROOT`
+- console path traversal (`GAME:`, `G:`, `S:\`, `T:\`, etc.) resolving outside intended roots
+- crafted shader containers, RPF archives, or PE inputs causing memory corruption in `xcl.exe`
+- accidental leakage of sensitive local paths or credentials in `report.json` or logs
 
-Bugs that only crash the game, or need online services XCL doesn't provide, are normal issues.
+## No Warranty
 
-## No warranty
-
-XCL is GPL-3.0-or-later and comes with no warranty (see `LICENSE`). Reports are handled when someone has
-time; there is no fixed response time.
+`xcl-ultimate` is licensed under **GPL-3.0-or-later** and comes with no warranty (see [`LICENSE`](LICENSE)).

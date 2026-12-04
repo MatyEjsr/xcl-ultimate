@@ -3,8 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://discord.gg/xcl"><img alt="Discord: join the server" src="https://img.shields.io/badge/Discord-join%20the%20server-7c5cff?style=for-the-badge"></a>
-  <a href="https://github.com/xcl-dev/xcl/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/xcl-dev/xcl/ci.yml?branch=main&style=for-the-badge&label=CI"></a>
+  <a href="https://github.com/MatyEjsr/xcl-ultimate/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/MatyEjsr/xcl-ultimate/ci.yml?branch=main&style=for-the-badge&label=CI"></a>
   <a href="LICENSE"><img alt="License: GPL-3.0-or-later" src="https://img.shields.io/badge/license-GPL--3.0--or--later-7c5cff?style=for-the-badge"></a>
   <img alt="Windows 10 / 11 x64" src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-2f80ed?style=for-the-badge">
   <img alt="Direct3D 12, Shader Model 6.6" src="https://img.shields.io/badge/D3D12-SM%206.6-1fb9d8?style=for-the-badge">
@@ -32,9 +31,12 @@ XCL is a compatibility layer that runs Xbox Series X|S (GDK) games you own on a 
 
 <p align="center"><img src="assets/readme/divider.svg" width="100%" alt=""></p>
 
-## Fork: `xcl-ultimate`
+## Fork: `MatyEjsr/xcl-ultimate`
 
-This repository is a performance- and stability-tuned fork of upstream [**XCL**](https://github.com/xcl-dev/xcl) (`ee7996ade6b8153f748a42232e81502edbb411f0`, **GPL-3.0-or-later**, see [`LICENSE`](LICENSE) and [`THIRD_PARTY.md`](THIRD_PARTY.md)), aimed at NVIDIA GPUs with Resizable BAR while keeping upstream memory optimizations (`XCL_NATIVE_MESH`, `XCL_NATIVE_WAVE32`, `XCL_NATIVE_BARRIER`, `XCL_GPU_DETILE`, `XCL_LOOK_OVERLAP`, and the VRAM Governor).
+**`MatyEjsr/xcl-ultimate`** is a personal fork built and tuned specifically for the author's desktop system (**AMD Ryzen 7 7800X3D [8 logical threads, native SSE4a], 32 GB RAM, NVIDIA GeForce RTX 3090 24 GB with Resizable BAR & 2048 MB NVIDIA DRS shader heap, Windows 11, DXC 1.9**). It is not affiliated with upstream `xcl-dev/xcl` issue trackers or merge queues.
+
+- **Upstream Base**: XCL revision `ee7996ade6b8153f748a42232e81502edbb411f0` ([upstream Radicle mirror](https://oak.radicle.garden/z2XCtmrkMiJ98bNZ6MTgHsckZEigd.git), **GPL-3.0-or-later**, see [`LICENSE`](LICENSE) and [`THIRD_PARTY.md`](THIRD_PARTY.md)), retaining upstream `XCL_NATIVE_MESH`, `XCL_NATIVE_WAVE32`, `XCL_NATIVE_BARRIER`, `XCL_GPU_DETILE`, `XCL_LOOK_OVERLAP`, and the VRAM Governor.
+- **Target Scope**: Maximum stability (`0` D3D12 device removals / `0` `nvlddmkm` TDRs) and throughput on NVIDIA Ampere (RTX 3090) + Zen 4 X3D (`target-cpu=native`, `release-lto`). Other GPUs/CPUs are untested.
 
 ### Ported Changes & Optimizations
 
@@ -43,8 +45,19 @@ This repository is a performance- and stability-tuned fork of upstream [**XCL**]
 | Quiet waits elision | `XCL_QUIET_WAITS=1` | [`austinayers/xcl`](https://codeberg.org/austinayers/xcl) (`7f04c0b7`) / [`VIctory-Hydra`](https://github.com/ToLIManl/VIctory-Hydra) (`60d36c7`, GPL-3.0-or-later) | Skips redundant full waits when nothing was recorded since the last one. |
 | Quad sample-mask culling | `XCL_SAMPLE_MASK=1` | [`austinayers/xcl`](https://codeberg.org/austinayers/xcl) (`7f04c0b7`) / [`VIctory-Hydra`](https://github.com/ToLIManl/VIctory-Hydra) (`60d36c7`, GPL-3.0-or-later) | Tracks `OMSetSampleMaskX` per list and skips draws leaving out the quad's first pixel (`Skip::SampleMask`). |
 | Redundant rebind skip | `XCL_REBIND_SKIP=1` | [`ProjectPhoenix`](https://github.com/Jockerino/ProjectPhoenix) (`844c2293`, GPL-3.0-or-later, #667) | Avoids rebinding identical root signatures/PSOs on a command list; extended in this fork to compose safely with `emit_native_mesh_stage` (`XCL_NATIVE_MESH=1`). |
-| Early depth-stencil propagation (opt-in) | `XCL_EARLY_DEPTH=1` | [`austinayers/xcl`](https://codeberg.org/austinayers/xcl) (`7f04c0b7`) / [`VIctory-Hydra`](https://github.com/ToLIManl/VIctory-Hydra) (`60d36c7`, GPL-3.0-or-later) | Propagates console `DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER` to `[earlydepthstencil]` / DXIL `ForceEarlyDepthStencil` with isolated cache key `xcl-early-depth-1`. **Default OFF / experimental**: can trigger `0x887a0006` (`DEVICE_HUNG`) on RTX 30-series under heavy world streaming. |
-| Release LTO profile | `[profile.release-lto]` | [`Cargo.toml`](Cargo.toml) | Thin LTO with `codegen-units = 1` (and optional `RUSTFLAGS="-C target-cpu=native"`). |
+| Early depth-stencil propagation (opt-in) | `XCL_EARLY_DEPTH=1` | [`austinayers/xcl`](https://codeberg.org/austinayers/xcl) (`7f04c0b7`) / [`VIctory-Hydra`](https://github.com/ToLIManl/VIctory-Hydra) (`60d36c7`, GPL-3.0-or-later) | Propagates console `DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER` to `[earlydepthstencil]` / DXIL `ForceEarlyDepthStencil` with isolated cache key `xcl-early-depth-1`. **Default OFF / experimental** (see benchmark table below). |
+| Release LTO profile | `[profile.release-lto]` | [`Cargo.toml`](Cargo.toml) | Thin LTO with `codegen-units = 1` (built with `RUSTFLAGS="-C target-cpu=native"`). |
+
+### RTX 3090 Verification Summary (180–240 s Runs, "A Newer Retail Game")
+
+| Profile | Mode / Notes | Stability (DevRem / `nvlddmkm`) | Steady Avg FPS | GPU Util (avg / max) | Peak VRAM | PSOs Built |
+|---|---|---|---|---|---|---|
+| Series X (`anaconda`) warm | `EarlyDepth` OFF, `NATIVE_MESH=1` | `0` / `NONE` | `0.43` | `52.8%` / `100%` | `10 092 MiB` | `1 098` |
+| **Series S (`lockhart`)** | `EarlyDepth` OFF, `NATIVE_MESH=1` (180 s) | `0` / `NONE` | `0.55` (`55/55` windows > 0) | **`66.3%`** / `100%` | `9 218 MiB` | `1 319` (`26 ms` wait) |
+| **Series S (`lockhart`) warm** | `EarlyDepth` OFF, default preset (180 s) | **`0` / `NONE`** | **`0.60`** | `45.0%` / `100%` | **`8 849 MiB`** | **`1 513`** (`65 ms` wait) |
+| Series S (`lockhart`) + `XCL_EARLY_DEPTH=1` warm | Experimental opt-in | **`0x887a0006` hang at `167.6 s`** | `0.60` | `61.4%` / `100%` | `9 063 MiB` | `1 596` |
+
+Because `lockhart` (`performance` preset) stayed free of device removals while delivering higher world throughput and lower VRAM (`8.8–9.2 GB`), both included launchers default to `XCL_DEVICE_TYPE=lockhart` with `XCL_EARLY_DEPTH=0`.
 
 ### Building & Tuned Launch
 
@@ -73,7 +86,7 @@ See [`scripts/launch-nvidia-tuned.ps1`](scripts/launch-nvidia-tuned.ps1) (`-Mode
 | **Unicorn Overlord**<br><sub>`SEGAofAmericaInc.Pa253b0c1Y` 1.0.0.6</sub> | ✅&nbsp;playable | fully playable | – |
 | **Fortnite**<br><sub>`436609B6.FortniteClient` 2.0.1461.7919</sub> | ✅&nbsp;works | works fully, as far as the game allows without its online services | the game itself is online-only (multiplayer servers) |
 | **XDefiant**<br><sub>`Ubisoft.XDefiant-Game` 1.0.0.186</sub> | ✅&nbsp;works | works fully, as far as the game allows without its servers | the game's own servers have been shut down |
-| **A newer retail game** | 🚧 | its 3D world loads and is visible, with some graphical artifacts; runs at ~5 fps there; on AMD GPUs use the [`amd-dev`](https://github.com/xcl-dev/xcl/tree/amd-dev) branch | unstable; some graphical artifacts |
+| **A newer retail game** | 🚧 | its 3D world loads and is visible, with some graphical artifacts; runs slowly while compiling shaders (see RTX 3090 summary above); on AMD GPUs use upstream's `amd-dev` branch | unstable; some graphical artifacts |
 
 ## Highlights
 
@@ -272,7 +285,7 @@ next to `xcl.exe`, directly next to `xcl.exe`, in `%LOCALAPPDATA%\XCL\D3D12\`, o
   and point `XCL_DXC_DIR` at its `bin\x64`. A Windows SDK may hold an older one (the same `10.0.26100.0`
   folder has DXC 1.7.2308 or 1.8.2502, depending on the SDK's revision). DXC 1.7's DXIL was 2–2.7 times the
   size of 1.9's for translated compute programs and took an NVIDIA driver 1.4–2.2 times as long to build
-  pipelines from ([#156](https://github.com/xcl-dev/xcl/issues/156)). `xcl run` prints the DXC it loaded, and
+  pipelines from (upstream XCL issue #156). `xcl run` prints the DXC it loaded, and
   `report.json` has it under `dxc`. A compute program with many memory-window accesses is compiled
   as two libraries, the program and its accessors, and linked, which is much faster for DXC
   (`XCL_LINK_MEM=0` turns it off); the linker needs DXC 1.8 or newer. With an older one the first
@@ -290,7 +303,7 @@ next to `xcl.exe`, directly next to `xcl.exe`, in `%LOCALAPPDATA%\XCL\D3D12\`, o
   made up of complete native waves can use the per-lane form for branches on whole-wave masks;
   split-wave64 programs that access LDS stay on the HLSL path to preserve instruction order
   between their two hardware wave32 halves.
-  Test results on other GPUs: [#42](https://github.com/xcl-dev/xcl/issues/42).
+  Fork issues / hardware notes: [`MatyEjsr/xcl-ultimate` Issues](https://github.com/MatyEjsr/xcl-ultimate/issues).
 
 ```powershell
 cargo build --release --workspace          # target\release\xcl.exe
@@ -813,9 +826,9 @@ part of the repository.
 
 ## Contributing
 
-Help is welcome – [`CONTRIBUTING.md`](CONTRIBUTING.md) has what a pull request needs, in short: small,
-one problem, tested. Test results on your GPU go to [#42](https://github.com/xcl-dev/xcl/issues/42),
-questions and talk to the [Discord server](https://discord.gg/xcl).
+This is a personal system-tuned fork (`MatyEjsr/xcl-ultimate`). Contributions, bug reports, and
+RTX/Windows tuning notes are welcome via [GitHub Issues](https://github.com/MatyEjsr/xcl-ultimate/issues)
+and pull requests – see [`CONTRIBUTING.md`](CONTRIBUTING.md) for license and testing expectations.
 
 <p align="center"><img src="assets/readme/divider.svg" width="100%" alt=""></p>
 
